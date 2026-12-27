@@ -6,15 +6,24 @@
 
 ---
 
-## Tính năng chính (Giai đoạn 1 — Bản chạy thực tế)
+## Tính năng chính (v0.2.0 — Pro 60 FPS H.264 & Giữ phím liên tục)
 
-* **Kết nối USB tương thích iOS 17–26.5.2 (`pymobiledevice3`):** Tự động quét iPhone, nạp Developer Disk Image (`mounter auto-mount`), mở RemoteXPC tunnel (`remote tunneld`), tự nhận diện Bundle ID cài từ Sideloadly, khởi chạy WebDriverAgent và chuyển tiếp cổng USB `8100` / `9100` (không đụng driver 3uTools/iTunes).
-* **Hiển thị màn hình qua cáp USB:** Nhận luồng MJPEG trực tiếp từ WDA cổng `9100`, chỉnh được FPS (tối đa 60), chất lượng JPEG và tỉ lệ thu phóng ngay trong app.
-* **Trình chỉnh sửa HUD trực quan (`F2`):** Kéo thả nút trực tiếp lên màn hình iPhone, chuột phải để thêm nhanh nút phím / cụm WASD / tâm chuột camera.
-* **Di chuyển WASD & Chạy nhanh:** Hỗ trợ 8 hướng chuẩn hóa vector chéo, tùy chỉnh bán kính vòng joystick và phím Shift chạy nhanh.
-* **Lia camera bằng chuột (FPS Aim Lock):** Khóa con trỏ trong khung game bằng Win32 `ClipCursor`, bật/tắt nhanh bằng phím `` ` `` (hoặc `Esc`), chỉnh riêng **Độ nhạy ngang (X)** và **Độ nhạy dọc (Y)**, tự reset biên vùng lia để xoay 360° không bị kẹt mép.
-* **Hồ sơ phím `.cfg`:** Lưu / nạp / chia sẻ bố cục phím, tích hợp sẵn hồ sơ **Free Fire mặc định cho iPhone 14** (`profiles/free_fire_default.cfg`).
-* **Chế độ Demo:** Cho phép mở phần mềm và thử chỉnh HUD / WASD / lia chuột ngay cả khi chưa cắm iPhone.
+* **Hình ảnh 60 FPS H.264 phần cứng qua cáp USB (`iKeyStream` + `PyAV`):** Tận dụng bộ mã hóa VideoToolbox H.264 trên chip Apple A15/A16/A17 gửi qua cổng USB `9200` (ReplayKit Broadcast Extension), giải mã không trễ khung hình (`SLICE`), tự tắt MJPEG trên WDA để giải phóng CPU cho cảm ứng! (Vẫn giữ WDA MJPEG `9100` làm dự phòng tự động).
+* **Cảm ứng đa điểm nhị phân tốc độ cao (`IKTouchSocketServer` cổng `8200`):** Nhúng máy chủ socket nhị phân trực tiếp trong `WebDriverAgentRunner-iOS.ipa` hỗ trợ giữ phím WASD / nút bắn **liên tục không nhấp nhả** (stateful `DOWN`/`MOVE`/`UP` tách riêng từng ngón tay) và tự động fallback sang chế độ Batch nếu phiên bản iOS yêu cầu.
+* **Kết nối USB tương thích iOS 17–26.5.2 (`pymobiledevice3`):** Tự động quét iPhone, nạp Developer Disk Image (`mounter auto-mount`), mở RemoteXPC tunnel (`remote tunneld`), tự nhận diện Bundle ID cài từ Sideloadly, khởi chạy WDA và chuyển tiếp cả 4 cổng USB (`8100`, `8200`, `9100`, `9200`) mà không đụng driver 3uTools/iTunes.
+* **Trình chỉnh sửa HUD trực quan (`F2`):** Kéo thả nút trực tiếp lên màn hình iPhone, chuột phải để thêm nhanh nút phím / cụm WASD / tâm chuột camera, nút **Xoay 90°** và tự động xoay theo hướng game.
+* **Di chuyển WASD & Lia camera bằng chuột (FPS Aim Lock):** Khóa con trỏ trong khung game bằng Win32 `ClipCursor`, bật/tắt nhanh bằng phím `` ` `` (hoặc `Esc`), chỉnh riêng **Độ nhạy ngang (X)** và **Độ nhạy dọc (Y)**, lưu/nạp hồ sơ **`.cfg`**.
+
+---
+
+## Hướng dẫn cài đặt v0.2.0 (2 file `.ipa` — vừa khít 3 App ID của Sideloadly miễn phí!)
+
+1. **Push mã nguồn mới lên GitHub (Repo Public)** -> vào tab **Actions** chạy 2 workflow macOS:
+   * **`Build WebDriverAgent Pro IPA (with Low-Latency Touch Socket 8200)`** -> tải **`WebDriverAgentRunner-iOS.ipa`** *(1 App ID)*.
+   * **`Build iKeyStream 60FPS H.264 IPA (for Sideloadly)`** -> tải **`iKeyStream-iOS.ipa`** *(2 App ID — gồm app chính + Broadcast Extension)*.
+2. **Cài cả 2 file `.ipa` bằng Sideloadly** vào iPhone 14 *(tổng 3/3 App ID miễn phí)* -> vào *Cài đặt -> Cài đặt chung -> Quản lý VPN & Thiết bị* bấm **Tin cậy**.
+3. **Trên Windows 11:** chạy lại `setup_windows.bat` (để cài thêm `av` giải mã H.264), sau đó mở `run_windows.bat` -> bấm **Kết nối & Điều khiển**.
+4. **Bật hình ảnh 60 FPS:** Mở app **iKeyStream** trên iPhone -> bấm nút tròn xanh -> chọn **Bắt đầu phát sóng** -> mở Free Fire. iKeyDesktop sẽ tự chuyển thanh trạng thái sang **`Video: H.264 60FPS (USB)`** và **`Touch: Socket 8200 (Giữ liên tục)`**!
 
 ---
 

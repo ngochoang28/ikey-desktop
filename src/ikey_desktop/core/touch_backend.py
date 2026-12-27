@@ -1,14 +1,17 @@
-"""Pluggable touch injection backends (Phase 1: optimized WDA W3C HTTP; Phase 2-ready interface)."""
+"""Pluggable touch injection backends (Phase 1: TCP_NODELAY WDA W3C HTTP; Phase 2-ready interface)."""
 
 from __future__ import annotations
 
 import abc
+import http.client
+import json
 import logging
+import socket
+import threading
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
-
-import requests
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -22,13 +25,13 @@ class TouchStroke:
     start_y: float
     end_x: float
     end_y: float
-    duration_ms: int = 35
+    duration_ms: int = 25
 
 
 class TouchBackend(abc.ABC):
     """Abstract touch transport backend.
 
-    Phase 1 uses ``WdaTouchBackend`` over localhost USB port 8100.
+    Phase 1 uses ``WdaTouchBackend`` over localhost USB port 8100 with TCP_NODELAY.
     Phase 2 can plug in a custom low-latency binary TCP/WebSocket backend here
     without modifying any UI, HUD editor, WASD, or mouse-look code.
     """
@@ -49,6 +52,10 @@ class TouchBackend(abc.ABC):
     def get_window_size(self) -> Tuple[float, float]:
         """Query current logical window size from device."""
 
+    def get_orientation(self) -> str:
+        """Return device orientation string ('PORTRAIT', 'LANDSCAPE', etc.)."""
+        return "LANDSCAPE"
+
     @abc.abstractmethod
     def dispatch_strokes(self, strokes: List[TouchStroke]) -> float:
         """Execute one or more simultaneous finger strokes. Returns round-trip latency in ms."""
@@ -63,7 +70,7 @@ def build_w3c_actions_payload(strokes: List[TouchStroke]) -> Dict:
     """Convert TouchStroke list into a W3C WebDriver multi-pointer payload for WDA."""
     actions = []
     for stroke in strokes:
-        dur = max(10, int(stroke.duration_ms))
+        dur = max(8, int(stroke.duration_ms))
         sx = int(round(stroke.start_x))
         sy = int(round(stroke.start_y))
         ex = int(round(stroke.end_x))
@@ -90,14 +97,40 @@ def build_w3c_actions_payload(strokes: List[TouchStroke]) -> Dict:
     return {"actions": actions}
 
 
+def orientation_to_rotation_deg(orientation: str, width: float, height: float) -> int:
+    """Map WDA orientation + logical window size to CW video rotation degrees (0, 90, 180, 270).
+
+    WDA MJPEG always streams the raw iOS hardware framebuffer in portrait orientation.
+    - Landscape-Left ('LANDSCAPE'): top of game is on the right edge -> rotate 270 deg (-90).
+    - Landscape-Right ('UIA_DEVICE_ORIENTATION_LANDSCAPERIGHT'): rotate 90 deg (+90).
+    """
+    ori = (orientation or "").upper()
+    if "LANDSCAPERIGHT" in ori or "LANDSCAPE_RIGHT" in ori:
+        return 90
+    if "LANDSCAPE" in ori:
+        return 270
+    if "UPSIDEDOWN" in ori:
+        return 180
+    if "PORTRAIT" in ori:
+        return 0
+    # Fallback to logical window dimensions
+    if width > height:
+        return 270
+    return 0
+
+
 class WdaTouchBackend(TouchBackend):
-    """Optimized WebDriverAgent HTTP Keep-Alive backend over USB port 8100."""
+    """Low-latency WebDriverAgent persistent HTTP/1.1 Keep-Alive backend with TCP_NODELAY."""
 
     def __init__(self, base_url: str = "http://127.0.0.1:8100", timeout: float = 3.0) -> None:
         self.base_url = base_url.rstrip("/")
+        parsed = urlsplit(self.base_url)
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or 8100
         self.timeout = timeout
-        self._http = requests.Session()
-        self._http.headers.update({"Connection": "keep-alive", "Content-Type": "application/json"})
+
+        self._io_lock = threading.Lock()
+        self._conn: Optional[http.client.HTTPConnection] = None
         self._session_id: Optional[str] = None
 
     @property
@@ -108,23 +141,78 @@ class WdaTouchBackend(TouchBackend):
     def session_id(self) -> Optional[str]:
         return self._session_id
 
+    def _ensure_conn(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            conn = http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
+            conn.connect()
+            if conn.sock is not None:
+                try:
+                    # Disable Nagle's algorithm to avoid Windows 15-40ms Delayed-ACK stalls!
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            self._conn = conn
+        return self._conn
+
+    def _reset_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict] = None,
+        retry: bool = True,
+    ) -> Tuple[int, Dict]:
+        payload_bytes = (
+            json.dumps(body, separators=(",", ":")).encode("utf-8")
+            if body is not None
+            else None
+        )
+        headers = {"Connection": "keep-alive"}
+        if payload_bytes is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(payload_bytes))
+
+        with self._io_lock:
+            for attempt in range(2 if retry else 1):
+                try:
+                    conn = self._ensure_conn()
+                    conn.request(method, path, body=payload_bytes, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    status = resp.status
+                    data = json.loads(raw.decode("utf-8")) if raw else {}
+                    return status, data if isinstance(data, dict) else {"value": data}
+                except (http.client.HTTPException, OSError):
+                    self._reset_conn()
+                    if attempt == 0 and retry:
+                        continue
+                    raise
+        raise RuntimeError("WDA HTTP request failed")
+
     def connect(self) -> Tuple[float, float]:
         # 1. Check /status (reuse existing sessionId if WDA already has one active)
-        resp = self._http.get(f"{self.base_url}/status", timeout=self.timeout)
-        resp.raise_for_status()
-        status_json = resp.json()
+        status, status_json = self._request_json("GET", "/status")
+        if status >= 400:
+            raise RuntimeError(f"WDA /status HTTP {status}")
         existing_sid = status_json.get("sessionId")
 
         if existing_sid:
             self._session_id = str(existing_sid)
         else:
-            sess_resp = self._http.post(
-                f"{self.base_url}/session",
-                json={"capabilities": {"alwaysMatch": {}, "firstMatch": [{}]}},
-                timeout=max(5.0, self.timeout),
+            st, payload = self._request_json(
+                "POST",
+                "/session",
+                {"capabilities": {"alwaysMatch": {}, "firstMatch": [{}]}},
             )
-            sess_resp.raise_for_status()
-            payload = sess_resp.json()
+            if st >= 400:
+                raise RuntimeError(f"WDA /session HTTP {st}: {payload}")
             sid = payload.get("sessionId") or (payload.get("value") or {}).get("sessionId")
             if not sid:
                 raise RuntimeError(f"WDA không trả về sessionId: {payload}")
@@ -138,20 +226,21 @@ class WdaTouchBackend(TouchBackend):
         if not self._session_id:
             return
         try:
-            self._http.post(
-                f"{self.base_url}/session/{self._session_id}/appium/settings",
-                json={
+            self._request_json(
+                "POST",
+                f"/session/{self._session_id}/appium/settings",
+                {
                     "settings": {
                         "waitForIdleTimeout": 0,
                         "animationCoolOffTimeout": 0,
                         "shouldWaitForQuiescence": False,
                         "snapshotMaxDepth": 1,
+                        "mjpegFixScreenshotOrientation": False,
                         "mjpegServerFramerate": 60,
-                        "mjpegServerScreenshotQuality": 40,
-                        "mjpegScalingFactor": 50,
+                        "mjpegServerScreenshotQuality": 28,
+                        "mjpegScalingFactor": 38,
                     }
                 },
-                timeout=self.timeout,
             )
         except Exception as exc:
             logger.warning("Không áp dụng được appium/settings (bỏ qua): %s", exc)
@@ -160,16 +249,17 @@ class WdaTouchBackend(TouchBackend):
         if not self._session_id:
             return
         try:
-            self._http.post(
-                f"{self.base_url}/session/{self._session_id}/appium/settings",
-                json={
+            self._request_json(
+                "POST",
+                f"/session/{self._session_id}/appium/settings",
+                {
                     "settings": {
+                        "mjpegFixScreenshotOrientation": False,
                         "mjpegServerFramerate": int(fps),
                         "mjpegServerScreenshotQuality": int(quality),
                         "mjpegScalingFactor": int(scale),
                     }
                 },
-                timeout=self.timeout,
             )
         except Exception as exc:
             logger.warning("Cập nhật cấu hình stream WDA thất bại: %s", exc)
@@ -178,12 +268,9 @@ class WdaTouchBackend(TouchBackend):
         if not self._session_id:
             return 844.0, 390.0
         try:
-            resp = self._http.get(
-                f"{self.base_url}/session/{self._session_id}/window/size",
-                timeout=self.timeout,
-            )
-            if resp.ok:
-                val = resp.json().get("value") or {}
+            st, data = self._request_json("GET", f"/session/{self._session_id}/window/size")
+            if st < 400:
+                val = data.get("value") or {}
                 w = float(val.get("width") or 0)
                 h = float(val.get("height") or 0)
                 if w > 0 and h > 0:
@@ -192,34 +279,37 @@ class WdaTouchBackend(TouchBackend):
             logger.warning("Không đọc được window/size từ WDA: %s", exc)
         return 844.0, 390.0
 
+    def get_orientation(self) -> str:
+        if not self._session_id:
+            return "LANDSCAPE"
+        try:
+            st, data = self._request_json("GET", f"/session/{self._session_id}/orientation")
+            if st < 400 and isinstance(data.get("value"), str):
+                return str(data["value"])
+        except Exception as exc:
+            logger.warning("Không đọc được orientation từ WDA: %s", exc)
+        w, h = self.get_window_size()
+        return "LANDSCAPE" if w >= h else "PORTRAIT"
+
     def dispatch_strokes(self, strokes: List[TouchStroke]) -> float:
         if not self._session_id or not strokes:
             return 0.0
         payload = build_w3c_actions_payload(strokes)
         t0 = time.perf_counter()
-        resp = self._http.post(
-            f"{self.base_url}/session/{self._session_id}/actions",
-            json=payload,
-            timeout=self.timeout,
-        )
+        st, _ = self._request_json("POST", f"/session/{self._session_id}/actions", payload)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if resp.status_code == 404:
-            # Session expired on device; reconnect lazily
+        if st == 404:
             logger.warning("WDA session hết hạn, đang tạo lại…")
             self._session_id = None
             self.connect()
-        else:
-            resp.raise_for_status()
+        elif st >= 400:
+            raise RuntimeError(f"WDA /actions HTTP {st}")
         return elapsed_ms
 
     def disconnect(self) -> None:
         self._session_id = None
-        try:
-            self._http.close()
-        except Exception:
-            pass
-        self._http = requests.Session()
-        self._http.headers.update({"Connection": "keep-alive", "Content-Type": "application/json"})
+        with self._io_lock:
+            self._reset_conn()
 
 
 class MockTouchBackend(TouchBackend):
@@ -247,6 +337,9 @@ class MockTouchBackend(TouchBackend):
 
     def get_window_size(self) -> Tuple[float, float]:
         return self._size
+
+    def get_orientation(self) -> str:
+        return "LANDSCAPE" if self._size[0] >= self._size[1] else "PORTRAIT"
 
     def dispatch_strokes(self, strokes: List[TouchStroke]) -> float:
         if not self._connected or not strokes:

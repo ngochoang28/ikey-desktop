@@ -251,19 +251,32 @@ class InspectorPanel(QFrame):
         # Stream & Touch Engine box
         stream_box = QGroupBox("Hình ảnh USB (WDA) & Độ trễ")
         tform = QFormLayout(stream_box)
+
+        preset_row = QHBoxLayout()
+        btn_fast = QPushButton("Siêu mượt")
+        btn_fast.clicked.connect(lambda: self._apply_stream_preset(60, 22, 32, 24))
+        btn_bal = QPushButton("Cân bằng")
+        btn_bal.clicked.connect(lambda: self._apply_stream_preset(60, 32, 42, 32))
+        btn_hd = QPushButton("Sắc nét")
+        btn_hd.clicked.connect(lambda: self._apply_stream_preset(45, 55, 60, 40))
+        preset_row.addWidget(btn_fast)
+        preset_row.addWidget(btn_bal)
+        preset_row.addWidget(btn_hd)
+        tform.addRow("Chế độ nhanh:", preset_row)
+
         self._fps_spin = QSpinBox()
         self._fps_spin.setRange(15, 60)
         self._fps_spin.valueChanged.connect(self._on_tuning_edited)
         self._qual_spin = QSpinBox()
-        self._qual_spin.setRange(15, 95)
+        self._qual_spin.setRange(10, 95)
         self._qual_spin.setSuffix(" %")
         self._qual_spin.valueChanged.connect(self._on_tuning_edited)
         self._scale_spin = QSpinBox()
-        self._scale_spin.setRange(25, 100)
+        self._scale_spin.setRange(20, 100)
         self._scale_spin.setSuffix(" %")
         self._scale_spin.valueChanged.connect(self._on_tuning_edited)
         self._tick_spin = QSpinBox()
-        self._tick_spin.setRange(20, 150)
+        self._tick_spin.setRange(15, 150)
         self._tick_spin.setSuffix(" ms")
         self._tick_spin.valueChanged.connect(self._on_tuning_edited)
         self._opacity_slider = QSlider(Qt.Orientation.Horizontal)
@@ -447,6 +460,16 @@ class InspectorPanel(QFrame):
         self._aim_sens_y.setValue(self._profile.aim.sens_y)
         self._syncing = False
         self.profileChanged.emit()
+
+    def _apply_stream_preset(self, fps: int, quality: int, scale: int, tick_ms: int) -> None:
+        self._syncing = True
+        self._fps_spin.setValue(fps)
+        self._qual_spin.setValue(quality)
+        self._scale_spin.setValue(scale)
+        self._tick_spin.setValue(tick_ms)
+        self._syncing = False
+        self._on_tuning_edited()
+        self.applyStreamTuningRequested.emit()
 
     def _on_tuning_edited(self, *_args) -> None:
         if self._syncing:

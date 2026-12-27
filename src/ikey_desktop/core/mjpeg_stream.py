@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import logging
+import socket
 import threading
 import time
 from typing import Callable, Optional
@@ -93,6 +94,12 @@ class MjpegStreamReader:
             try:
                 conn = http.client.HTTPConnection(host, port, timeout=4.0)
                 self._active_conn = conn
+                conn.connect()
+                if conn.sock is not None:
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
                 conn.request("GET", path, headers={"Connection": "keep-alive"})
                 resp = conn.getresponse()
                 if resp.status >= 400:

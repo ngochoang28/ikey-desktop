@@ -1,0 +1,72 @@
+name: Build iKeyStream 60FPS H.264 IPA (for Sideloadly)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - "ios/iKeyStream/**"
+      - ".github/workflows/build-stream-ipa.yml"
+
+jobs:
+  build-stream-ipa:
+    name: Build Unsigned iKeyStream-iOS.ipa (macOS Xcode)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        working-directory: ios/iKeyStream
+        run: |
+          xcodebuild -version
+          xcodegen generate
+
+      - name: Compile iKeyStream + ReplayKit Extension (unsigned iphoneos)
+        working-directory: ios/iKeyStream
+        run: |
+          xcodebuild clean build \
+            -project iKeyStream.xcodeproj \
+            -scheme iKeyStream \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath derived_data \
+            DEBUG_INFORMATION_FORMAT=dwarf \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package iKeyStream-iOS.ipa (clean for Sideloadly)
+        working-directory: ios/iKeyStream
+        run: |
+          APP_PATH=$(find derived_data/Build/Products -maxdepth 3 -name "iKeyStream.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: iKeyStream.app not found!"
+            find derived_data/Build/Products -maxdepth 4
+            exit 1
+          fi
+          echo "Found iKeyStream.app at: $APP_PATH"
+          ls -la "$APP_PATH/PlugIns"
+
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+
+          # Strip .dSYM and _CodeSignature so Sideloadly signs both App + Broadcast Extension cleanly
+          find Payload -name "*.dSYM" -type d -exec rm -rf {} +
+          find Payload -name "_CodeSignature" -type d -exec rm -rf {} +
+
+          zip -r -9 ../../iKeyStream-iOS.ipa Payload
+          ls -lh ../../iKeyStream-iOS.ipa
+
+      - name: Upload iKeyStream-iOS.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iKeyStream-iOS-IPA
+          path: iKeyStream-iOS.ipa
+          retention-days: 30

@@ -44,6 +44,7 @@ jobs:
             --name iKeyDesktop `
             --add-data "profiles;profiles" `
             --collect-all pymobiledevice3 `
+            --collect-all av `
             --collect-submodules ikey_desktop `
             src/ikey_desktop/main.py
 

@@ -91,18 +91,18 @@ class EngineTuning:
     """Stream & touch engine tuning parameters saved alongside the profile."""
 
     mjpeg_fps: int = 60
-    mjpeg_quality: int = 40
-    mjpeg_scale: int = 50
-    tick_ms: int = 45
-    tap_duration_ms: int = 20
+    mjpeg_quality: int = 28
+    mjpeg_scale: int = 38
+    tick_ms: int = 30
+    tap_duration_ms: int = 12
     overlay_opacity: float = 0.72
 
     def __post_init__(self) -> None:
         self.mjpeg_fps = max(10, min(60, int(self.mjpeg_fps)))
         self.mjpeg_quality = max(10, min(95, int(self.mjpeg_quality)))
-        self.mjpeg_scale = max(25, min(100, int(self.mjpeg_scale)))
-        self.tick_ms = max(20, min(200, int(self.tick_ms)))
-        self.tap_duration_ms = max(10, min(120, int(self.tap_duration_ms)))
+        self.mjpeg_scale = max(20, min(100, int(self.mjpeg_scale)))
+        self.tick_ms = max(15, min(200, int(self.tick_ms)))
+        self.tap_duration_ms = max(8, min(120, int(self.tap_duration_ms)))
         self.overlay_opacity = max(0.0, min(1.0, float(self.overlay_opacity)))
 
 
@@ -232,10 +232,10 @@ def create_free_fire_preset() -> KeymapProfile:
         ],
         tuning=EngineTuning(
             mjpeg_fps=60,
-            mjpeg_quality=40,
-            mjpeg_scale=50,
-            tick_ms=45,
-            tap_duration_ms=20,
+            mjpeg_quality=28,
+            mjpeg_scale=38,
+            tick_ms=30,
+            tap_duration_ms=12,
             overlay_opacity=0.72,
         ),
     )

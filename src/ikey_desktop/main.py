@@ -65,20 +65,31 @@ def main(argv: Optional[list[str]] = None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
-    from PySide6.QtWidgets import QApplication
-    from .ui.main_window import MainWindow
+    try:
+        from PySide6.QtWidgets import QApplication
+        from .ui.main_window import MainWindow
 
-    app = QApplication(sys.argv)
-    profiles_dir = resolve_profiles_dir()
-    initial_profile = Path(args.profile) if args.profile else None
+        app = QApplication(sys.argv)
+        profiles_dir = resolve_profiles_dir()
+        initial_profile = Path(args.profile) if args.profile else None
 
-    window = MainWindow(
-        profiles_dir=profiles_dir,
-        initial_profile_path=initial_profile,
-        start_demo=args.demo,
-    )
-    window.show()
-    return app.exec()
+        window = MainWindow(
+            profiles_dir=profiles_dir,
+            initial_profile_path=initial_profile,
+            start_demo=args.demo,
+        )
+        window.show()
+        return app.exec()
+    except Exception:
+        import traceback
+
+        err_text = traceback.format_exc()
+        print(err_text, file=sys.stderr)
+        try:
+            Path("ikey_crash.log").write_text(err_text, encoding="utf-8")
+        except Exception:
+            pass
+        return 1
 
 
 if __name__ == "__main__":

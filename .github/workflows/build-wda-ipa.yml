@@ -1,4 +1,4 @@
-name: Build WebDriverAgent IPA (for Sideloadly)
+name: Build WebDriverAgent Pro IPA (with Low-Latency Touch Socket 8200)
 
 on:
   workflow_dispatch:
@@ -8,13 +8,23 @@ on:
         required: false
         default: "master"
         type: string
+  push:
+    branches: [ main ]
+    paths:
+      - "ios/wda_patch/**"
+      - ".github/workflows/build-wda-ipa.yml"
 
 jobs:
   build-ipa:
-    name: Build Unsigned WDA .ipa (macOS Xcode)
+    name: Build Unsigned WDA + IKTouchSocket .ipa (macOS Xcode)
     runs-on: macos-latest
 
     steps:
+      - name: Checkout iKeyDesktop repo (for IKTouchSocketServer patch)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
       - name: Checkout appium/WebDriverAgent
         uses: actions/checkout@v4
         with:
@@ -22,6 +32,11 @@ jobs:
           ref: ${{ inputs.wda_ref || 'master' }}
           submodules: recursive
           path: WebDriverAgent
+
+      - name: Inject IKTouchSocketServer (port 8200 binary touch daemon)
+        run: |
+          python3 repo/ios/wda_patch/apply_wda_patch.py WebDriverAgent repo/ios/wda_patch
+          grep -n "IKTouchSocketServer" WebDriverAgent/WebDriverAgentRunner/UITestingUITests.m
 
       - name: Check available Xcode version
         run: |
@@ -37,12 +52,13 @@ jobs:
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
             -derivedDataPath derived_data \
+            DEBUG_INFORMATION_FORMAT=dwarf \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES
 
-      - name: Package WebDriverAgentRunner-iOS.ipa (Sideloadly format)
+      - name: Package WebDriverAgentRunner-iOS.ipa (clean for Sideloadly)
         working-directory: WebDriverAgent
         run: |
           APP_PATH=$(find derived_data/Build/Products -maxdepth 3 -name "WebDriverAgentRunner-Runner.app" -type d | head -n 1)
@@ -52,10 +68,17 @@ jobs:
             exit 1
           fi
           echo "Found runner app at: $APP_PATH"
-          ls -la "$APP_PATH/PlugIns"
 
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
+
+          # Strip .dSYM and _CodeSignature so Sideloadly v0.70+ signs cleanly without error (-40)
+          find Payload -name "*.dSYM" -type d -exec rm -rf {} +
+          find Payload -name "_CodeSignature" -type d -exec rm -rf {} +
+
+          echo "Cleaned PlugIns contents:"
+          ls -la Payload/WebDriverAgentRunner-Runner.app/PlugIns
+
           zip -r -9 ../WebDriverAgentRunner-iOS.ipa Payload
           ls -lh ../WebDriverAgentRunner-iOS.ipa
 

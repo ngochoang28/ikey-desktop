@@ -13,7 +13,7 @@ from ikey_desktop.core.coords import CoordinateMapper
 from ikey_desktop.core.input_engine import MultiTouchEngine
 from ikey_desktop.core.mjpeg_stream import MjpegStreamReader
 from ikey_desktop.core.profile import create_free_fire_preset
-from ikey_desktop.core.touch_backend import WdaTouchBackend
+from ikey_desktop.core.touch_backend import WdaTouchBackend, orientation_to_rotation_deg
 
 
 class _FakeWdaState:
@@ -40,6 +40,8 @@ def _start_mock_wda_server(state: _FakeWdaState):
                 self._send_json(200, {"sessionId": "fake-sess-123", "value": {"state": "success"}})
             elif self.path == "/session/fake-sess-123/window/size":
                 self._send_json(200, {"value": {"width": 844, "height": 390}})
+            elif self.path == "/session/fake-sess-123/orientation":
+                self._send_json(200, {"value": "LANDSCAPE"})
             else:
                 self._send_json(404, {"value": {"error": "not found"}})
 
@@ -101,6 +103,10 @@ class TestLiveWdaAndMjpeg(unittest.TestCase):
             backend = WdaTouchBackend(f"http://127.0.0.1:{port}")
             w, h = backend.connect()
             self.assertEqual((w, h), (844.0, 390.0))
+            self.assertEqual(backend.get_orientation(), "LANDSCAPE")
+            self.assertEqual(orientation_to_rotation_deg("LANDSCAPE", w, h), 270)
+            self.assertEqual(orientation_to_rotation_deg("UIA_DEVICE_ORIENTATION_LANDSCAPERIGHT", w, h), 90)
+            self.assertEqual(orientation_to_rotation_deg("PORTRAIT", 390, 844), 0)
             self.assertTrue(backend.is_connected)
             self.assertEqual(len(state.settings_calls), 1)
             self.assertEqual(state.settings_calls[0]["settings"]["waitForIdleTimeout"], 0)

@@ -11,17 +11,33 @@ import json
 import logging
 import os
 import platform
+import re
 import socket
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import requests
 
 logger = logging.getLogger(__name__)
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI color/styling escape sequences from CLI output."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def _clean_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    env["NO_COLOR"] = "1"
+    env["TERM"] = "dumb"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
 
 
 @dataclass
@@ -55,7 +71,9 @@ class BridgeStatus:
     wda_running: bool = False
     wda_bundle_id: str = ""
     forward_wda_port: int = 8100
+    forward_touch_port: int = 8200
     forward_mjpeg_port: int = 9100
+    forward_h264_port: int = 9200
     device: Optional[IosDeviceInfo] = None
 
 
@@ -87,8 +105,8 @@ def _subprocess_creationflags() -> int:
 
 
 def parse_usbmux_list_output(raw_text: str) -> List[IosDeviceInfo]:
-    """Parse JSON output from `pymobiledevice3 usbmux list --no-color`."""
-    raw_text = raw_text.strip()
+    """Parse JSON output from `pymobiledevice3 usbmux list` (tolerant of ANSI color codes)."""
+    raw_text = strip_ansi(raw_text).strip()
     if not raw_text:
         return []
     # Sometimes pymobiledevice3 prints warnings before the JSON array.
@@ -122,7 +140,7 @@ def parse_usbmux_list_output(raw_text: str) -> List[IosDeviceInfo]:
 
 def parse_wda_bundle_ids(raw_text: str) -> List[str]:
     """Extract likely WebDriverAgent / XCTest runner bundle IDs from `pymobiledevice3 apps list`."""
-    raw_text = raw_text.strip()
+    raw_text = strip_ansi(raw_text).strip()
     if not raw_text:
         return []
     start = raw_text.find("{")
@@ -192,19 +210,26 @@ class IosDeviceManager:
         self,
         log_callback: Optional[Callable[[str], None]] = None,
         wda_port: int = 8100,
+        touch_port: int = 8200,
         mjpeg_port: int = 9100,
+        h264_port: int = 9200,
         base_cmd: Optional[List[str]] = None,
     ) -> None:
         self._log_cb = log_callback
         self.wda_port = wda_port
+        self.touch_port = touch_port
         self.mjpeg_port = mjpeg_port
+        self.h264_port = h264_port
         self.base_cmd = base_cmd or resolve_pymobiledevice3_cmd()
         self.status = BridgeStatus(
             is_admin=is_windows_admin(),
             forward_wda_port=wda_port,
+            forward_touch_port=touch_port,
             forward_mjpeg_port=mjpeg_port,
+            forward_h264_port=h264_port,
         )
         self._procs: dict[str, subprocess.Popen] = {}
+        self._help_cache: dict[Tuple[str, ...], str] = {}
         self._lock = threading.Lock()
 
     def _log(self, msg: str) -> None:
@@ -222,6 +247,9 @@ class IosDeviceManager:
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=_clean_env(),
                 timeout=timeout,
                 creationflags=_subprocess_creationflags(),
             )
@@ -233,6 +261,21 @@ class IosDeviceManager:
         except Exception as exc:
             return 1, "", str(exc)
 
+    def _get_subcommand_help(self, subcmd: Tuple[str, ...]) -> str:
+        if subcmd not in self._help_cache:
+            _rc, out, err = self._run_short(list(subcmd) + ["--help"], timeout=8.0)
+            self._help_cache[subcmd] = strip_ansi((out or "") + "\n" + (err or ""))
+        return self._help_cache[subcmd]
+
+    def _device_selector_args(self, subcmd: Tuple[str, ...], udid: str) -> List[str]:
+        """Auto-pick --serial vs --udid according to the installed pymobiledevice3 version."""
+        help_text = self._get_subcommand_help(subcmd)
+        if "--serial" in help_text:
+            return ["--serial", udid]
+        if "--udid" in help_text:
+            return ["--udid", udid]
+        return []
+
     def _spawn_managed(self, name: str, cmd: List[str]) -> subprocess.Popen:
         self._stop_proc(name)
         self._log(f"[USB] Chạy {name}: {' '.join(cmd)}")
@@ -241,6 +284,9 @@ class IosDeviceManager:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_clean_env(),
             bufsize=1,
             creationflags=_subprocess_creationflags(),
         )
@@ -274,7 +320,14 @@ class IosDeviceManager:
 
     def stop_all(self) -> None:
         """Cleanly terminate all spawned forwards, xcuitest, and tunneld processes."""
-        for name in ("xcuitest", "forward_wda", "forward_mjpeg", "tunneld"):
+        for name in (
+            "xcuitest",
+            "forward_wda",
+            "forward_touch",
+            "forward_mjpeg",
+            "forward_h264",
+            "tunneld",
+        ):
             self._stop_proc(name)
         self.status.wda_running = False
         self.status.tunneld_running = False
@@ -282,12 +335,9 @@ class IosDeviceManager:
 
     def list_usb_devices(self) -> List[IosDeviceInfo]:
         """Return USB-connected iPhones via `pymobiledevice3 usbmux list`."""
-        rc, out, err = self._run_short(["usbmux", "list", "--no-color", "--usb"], timeout=8.0)
+        rc, out, err = self._run_short(["usbmux", "list"], timeout=10.0)
         if rc != 0:
-            # Retry without --usb flag for compatibility across pymobiledevice3 versions
-            rc, out, err = self._run_short(["usbmux", "list", "--no-color"], timeout=8.0)
-        if rc != 0:
-            self._log(f"[USB] Lỗi quét thiết bị: {err.strip() or out.strip()}")
+            self._log(f"[USB] Lỗi quét thiết bị: {strip_ansi(err or out).strip()}")
             return []
         devices = parse_usbmux_list_output(out)
         # Prefer USB entries over Network entries
@@ -296,12 +346,10 @@ class IosDeviceManager:
 
     def detect_wda_bundles(self, udid: str) -> List[str]:
         """Inspect installed apps on device to auto-find Sideloadly-signed WDA runner."""
-        rc, out, err = self._run_short(
-            ["apps", "list", "--udid", udid, "--no-color"],
-            timeout=15.0,
-        )
+        sel = self._device_selector_args(("apps", "list"), udid)
+        rc, out, err = self._run_short(["apps", "list"] + sel, timeout=15.0)
         if rc != 0:
-            self._log(f"[USB] Không đọc được danh sách app: {err.strip()}")
+            self._log(f"[USB] Không đọc được danh sách app: {strip_ansi(err or out).strip()}")
             return []
         bundles = parse_wda_bundle_ids(out)
         if bundles:
@@ -375,8 +423,9 @@ class IosDeviceManager:
     def mount_developer_image(self, udid: str) -> bool:
         """Auto-mount Developer Disk Image / Personalized Cryptex (required for iOS 17–26)."""
         self._log("[DDI] Đang kiểm tra / nạp Developer Disk Image cho iOS…")
-        rc, out, err = self._run_short(["mounter", "auto-mount", "--udid", udid], timeout=40.0)
-        combined = (out + "\n" + err).strip()
+        sel = self._device_selector_args(("mounter", "auto-mount"), udid)
+        rc, out, err = self._run_short(["mounter", "auto-mount"] + sel, timeout=40.0)
+        combined = strip_ansi((out + "\n" + err)).strip()
         if rc == 0 or "already mounted" in combined.lower():
             self.status.ddi_mounted = True
             self._log("[DDI] Developer Disk Image đã sẵn sàng.")
@@ -385,19 +434,20 @@ class IosDeviceManager:
         return False
 
     def start_port_forwards(self, udid: str) -> None:
-        """Forward local ports 8100 (WDA HTTP) and 9100 (WDA MJPEG) to the iPhone over USB."""
-        if not is_port_open("127.0.0.1", self.wda_port):
-            self._spawn_managed(
-                "forward_wda",
-                self.base_cmd
-                + ["usbmux", "forward", "--udid", udid, str(self.wda_port), str(self.wda_port)],
-            )
-        if not is_port_open("127.0.0.1", self.mjpeg_port):
-            self._spawn_managed(
-                "forward_mjpeg",
-                self.base_cmd
-                + ["usbmux", "forward", "--udid", udid, str(self.mjpeg_port), str(self.mjpeg_port)],
-            )
+        """Forward USB ports: 8100 (WDA), 8200 (Fast Touch Socket), 9100 (MJPEG), 9200 (H.264 60FPS)."""
+        sel = self._device_selector_args(("usbmux", "forward"), udid)
+        port_specs = [
+            ("forward_wda", self.wda_port),
+            ("forward_touch", self.touch_port),
+            ("forward_mjpeg", self.mjpeg_port),
+            ("forward_h264", self.h264_port),
+        ]
+        for proc_name, port in port_specs:
+            if not is_port_open("127.0.0.1", port):
+                self._spawn_managed(
+                    proc_name,
+                    self.base_cmd + ["usbmux", "forward"] + sel + [str(port), str(port)],
+                )
 
     def launch_wda(self, udid: str, bundle_id: str, wait_timeout: float = 20.0) -> bool:
         """Launch WebDriverAgent XCTest runner over the iOS 26 RemoteXPC tunnel and wait for HTTP 8100."""

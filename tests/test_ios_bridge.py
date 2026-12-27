@@ -13,20 +13,18 @@ from ikey_desktop.core.ios_bridge import (
 
 
 class TestIosBridgeParsing(unittest.TestCase):
-    def test_parse_usbmux_list_with_warning_prefix(self) -> None:
+    def test_parse_usbmux_list_with_warning_prefix_and_ansi_colors(self) -> None:
         sample = (
             "WARNING: some notice\n"
-            + json.dumps(
-                [
-                    {
-                        "ConnectionType": "USB",
-                        "DeviceName": "iPhone 14 cua Hoang",
-                        "ProductType": "iPhone14,7",
-                        "ProductVersion": "26.5.2",
-                        "UniqueDeviceID": "00008110-001234567890001E",
-                    }
-                ]
-            )
+            "\x1b[32m[\x1b[0m\n"
+            "  {\n"
+            '    \x1b[36m"ConnectionType"\x1b[0m: "USB",\n'
+            '    "DeviceName": "iPhone 14 cua Hoang",\n'
+            '    "ProductType": "iPhone14,7",\n'
+            '    "ProductVersion": "26.5.2",\n'
+            '    "UniqueDeviceID": "00008110-001234567890001E"\n'
+            "  }\n"
+            "\x1b[32m]\x1b[0m\n"
         )
         devices = parse_usbmux_list_output(sample)
         self.assertEqual(len(devices), 1)

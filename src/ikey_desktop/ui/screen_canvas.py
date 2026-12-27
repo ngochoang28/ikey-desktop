@@ -49,6 +49,7 @@ class ScreenCanvas(QWidget):
         self._engine = engine
 
         self._frame_image: Optional[QImage] = None
+        self._rotation_deg: int = 270  # 0, 90, 180, 270 (270 = -90 CCW landscape for Free Fire!)
         self._demo_mode: bool = False
         self._demo_aim_offset = QPointF(0.0, 0.0)
 
@@ -125,34 +126,53 @@ class ScreenCanvas(QWidget):
         self.nodeSelected.emit(node_id)
         self.update()
 
-    def update_jpeg_frame(self, jpeg_bytes: bytes) -> None:
-        img = QImage.fromData(jpeg_bytes, "JPG")
+    @property
+    def rotation_deg(self) -> int:
+        return self._rotation_deg
+
+    def set_rotation_deg(self, deg: int) -> None:
+        self._rotation_deg = int(deg) % 360
+        if self._frame_image is not None and not self._frame_image.isNull():
+            dw, dh = self._rotated_frame_size()
+            self._mapper.sync_orientation_from_frame(int(dw), int(dh))
+        self.update()
+
+    def rotate_cw_90(self) -> int:
+        self.set_rotation_deg((self._rotation_deg + 90) % 360)
+        return self._rotation_deg
+
+    def _rotated_frame_size(self) -> Tuple[float, float]:
+        if self._frame_image is None or self._frame_image.isNull():
+            if self._profile.orientation == "portrait":
+                return 390.0, 844.0
+            return 844.0, 390.0
+        fw, fh = float(self._frame_image.width()), float(self._frame_image.height())
+        if self._rotation_deg in (90, 270):
+            return fh, fw
+        return fw, fh
+
+    def update_qimage_frame(self, img: QImage) -> None:
         if img.isNull():
             return
-        prev_size = (
-            (self._frame_image.width(), self._frame_image.height())
-            if self._frame_image is not None
-            else (0, 0)
-        )
+        prev_size = self._rotated_frame_size() if self._frame_image is not None else (0.0, 0.0)
         self._frame_image = img
-        if (img.width(), img.height()) != prev_size:
-            self._mapper.sync_orientation_from_frame(img.width(), img.height())
-            self.frameSizeChanged.emit(img.width(), img.height())
+        cur_size = self._rotated_frame_size()
+        if cur_size != prev_size:
+            self._mapper.sync_orientation_from_frame(int(cur_size[0]), int(cur_size[1]))
+            self.frameSizeChanged.emit(int(cur_size[0]), int(cur_size[1]))
         self.update()
+
+    def update_jpeg_frame(self, jpeg_bytes: bytes) -> None:
+        img = QImage.fromData(jpeg_bytes, "JPG")
+        if not img.isNull():
+            self.update_qimage_frame(img)
 
     def clear_frame(self) -> None:
         self._frame_image = None
         self.update()
 
     def _compute_video_rect(self) -> ScreenRect:
-        if self._frame_image is not None and not self._frame_image.isNull():
-            fw, fh = float(self._frame_image.width()), float(self._frame_image.height())
-        else:
-            # Default iPhone 14 aspect ratio (landscape or portrait depending on profile)
-            if self._profile.orientation == "portrait":
-                fw, fh = 390.0, 844.0
-            else:
-                fw, fh = 844.0, 390.0
+        fw, fh = self._rotated_frame_size()
         self._video_rect = compute_fitted_rect(
             float(self.width()), float(self.height()), fw, fh
         )
@@ -243,9 +263,31 @@ class ScreenCanvas(QWidget):
         rect = self._compute_video_rect()
         qrect = QRectF(rect.x, rect.y, rect.width, rect.height)
 
-        # 1. Draw live iPhone video frame or Demo/Standby screen
+        # 1. Draw live iPhone video frame (rotated directly in QPainter — zero CPU copy!) or Demo/Standby
         if self._frame_image is not None and not self._frame_image.isNull():
-            painter.drawImage(qrect, self._frame_image)
+            if self._rotation_deg == 0:
+                painter.drawImage(qrect, self._frame_image)
+            else:
+                painter.save()
+                cx, cy = qrect.center().x(), qrect.center().y()
+                painter.translate(cx, cy)
+                painter.rotate(float(self._rotation_deg))
+                if self._rotation_deg in (90, 270):
+                    target = QRectF(
+                        -qrect.height() * 0.5,
+                        -qrect.width() * 0.5,
+                        qrect.height(),
+                        qrect.width(),
+                    )
+                else:
+                    target = QRectF(
+                        -qrect.width() * 0.5,
+                        -qrect.height() * 0.5,
+                        qrect.width(),
+                        qrect.height(),
+                    )
+                painter.drawImage(target, self._frame_image)
+                painter.restore()
         elif self._demo_mode:
             self._paint_demo_background(painter, qrect)
         else:
