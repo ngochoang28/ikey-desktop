@@ -1,4 +1,5 @@
 import CoreMedia
+import Foundation
 import ReplayKit
 
 /// ReplayKit Broadcast Upload Handler capturing 60 FPS hardware-encoded H.264 over USB port 9200.

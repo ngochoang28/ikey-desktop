@@ -64,7 +64,7 @@ final class H264HardwareEncoder {
         let duration = CMSampleBufferGetDuration(sampleBuffer)
         var frameProps: CFDictionary? = nil
         if forceKey {
-            frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!] as CFDictionary
+            frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
         }
 
         VTCompressionSessionEncodeFrame(
@@ -147,14 +147,14 @@ final class H264HardwareEncoder {
     fileprivate func handleEncodedSample(_ sampleBuffer: CMSampleBuffer, status: OSStatus) {
         guard status == noErr, CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
-        // Detect IDR keyframe cleanly via bridged attachments dictionary
+        // Detect IDR keyframe cleanly via bridged NSDictionary (avoids CFString Hashable error)
         var isKeyframe = true
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(
             sampleBuffer,
             createIfNecessary: false
-        ) as? [[CFString: Any]],
+        ) as? [NSDictionary],
            let first = attachments.first,
-           let notSync = first[kCMSampleBufferAttachmentKey_NotSync] as? Bool {
+           let notSync = first[kCMSampleBufferAttachmentKey_NotSync as NSString] as? Bool {
             isKeyframe = !notSync
         }
 

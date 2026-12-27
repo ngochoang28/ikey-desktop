@@ -1,5 +1,7 @@
+import Foundation
 import ReplayKit
 import SwiftUI
+import UIKit
 
 struct BroadcastPickerView: UIViewRepresentable {
     func makeUIView(context: Context) -> RPSystemBroadcastPickerView {

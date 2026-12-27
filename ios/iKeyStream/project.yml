@@ -33,6 +33,7 @@ targets:
     dependencies:
       - target: iKeyStreamBroadcast
         embed: true
+        codeSign: false
 
   iKeyStreamBroadcast:
     type: app-extension
