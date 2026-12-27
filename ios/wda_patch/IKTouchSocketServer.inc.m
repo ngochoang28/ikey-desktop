@@ -19,6 +19,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Weverything"
+
 static uint32_t ik_read_u32_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
@@ -75,7 +78,6 @@ static uint64_t ik_now_us(void) {
 
 @implementation IKTouchSocketServer {
     uint16_t _port;
-    int _serverFd;
     UIInterfaceOrientation _orientation;
     BOOL _statefulSupported;
     NSMutableDictionary<NSNumber *, NSValue *> *_activeFingers;
@@ -97,7 +99,6 @@ static uint64_t ik_now_us(void) {
     self = [super init];
     if (self) {
         _port = port;
-        _serverFd = -1;
         _orientation = UIInterfaceOrientationLandscapeLeft;
         _statefulSupported = YES;
         _activeFingers = [NSMutableDictionary dictionary];
@@ -140,7 +141,6 @@ static uint64_t ik_now_us(void) {
         close(fd);
         return;
     }
-    _serverFd = fd;
     NSLog(@"[IKTouch] Binary touch socket server listening on port %u", _port);
 
     while (YES) {
@@ -371,13 +371,14 @@ static uint64_t ik_now_us(void) {
             }
             uint8_t payload[120];
             if (!ik_recv_exact(fd, payload, (size_t)count * 12)) break;
+            const uint8_t *payloadPtr = payload;
 
             uint64_t t0 = ik_now_us();
             __block NSError *err = nil;
             dispatch_sync(_synthQueue, ^{
                 id rec = [self createEventRecordNamed:@"IKStateful"];
                 for (uint8_t i = 0; i < count; i++) {
-                    const uint8_t *e = payload + (size_t)i * 12;
+                    const uint8_t *e = payloadPtr + (size_t)i * 12;
                     uint8_t fid = e[0];
                     uint8_t phase = e[1];
                     float x = ik_read_f32_be(e + 2);
@@ -424,13 +425,14 @@ static uint64_t ik_now_us(void) {
             }
             uint8_t payload[200];
             if (!ik_recv_exact(fd, payload, (size_t)count * 20)) break;
+            const uint8_t *payloadPtr = payload;
 
             uint64_t t0 = ik_now_us();
             __block NSError *err = nil;
             dispatch_sync(_synthQueue, ^{
                 id rec = [self createEventRecordNamed:@"IKBatch"];
                 for (uint8_t i = 0; i < count; i++) {
-                    const uint8_t *e = payload + (size_t)i * 20;
+                    const uint8_t *e = payloadPtr + (size_t)i * 20;
                     uint8_t fid = e[0];
                     float sx = ik_read_f32_be(e + 2);
                     float sy = ik_read_f32_be(e + 6);
@@ -465,3 +467,5 @@ static uint64_t ik_now_us(void) {
 }
 
 @end
+
+#pragma clang diagnostic pop

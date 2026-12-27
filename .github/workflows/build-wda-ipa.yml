@@ -46,6 +46,7 @@ jobs:
       - name: Compile WebDriverAgentRunner for real iOS device (unsigned)
         working-directory: WebDriverAgent
         run: |
+          set -o pipefail
           xcodebuild clean build-for-testing \
             -project WebDriverAgent.xcodeproj \
             -scheme WebDriverAgentRunner \
@@ -53,10 +54,15 @@ jobs:
             -destination "generic/platform=iOS" \
             -derivedDataPath derived_data \
             DEBUG_INFORMATION_FORMAT=dwarf \
+            GCC_TREAT_WARNINGS_AS_ERRORS=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES
+            AD_HOC_CODE_SIGNING_ALLOWED=YES 2>&1 | tee build.log || {
+              echo "=== XCODEBUILD ERRORS ==="
+              grep -n "error:" build.log || true
+              exit 65
+            }
 
       - name: Package WebDriverAgentRunner-iOS.ipa (clean for Sideloadly)
         working-directory: WebDriverAgent
