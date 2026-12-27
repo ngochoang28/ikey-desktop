@@ -93,17 +93,18 @@ class H264StreamReader:
     """Streams 60 FPS hardware-encoded H.264 from iKeyStream ReplayKit over USB port 9200.
 
     Decodes each Annex-B access unit immediately with PyAV (`thread_type="SLICE"` for
-    zero multi-frame reorder lag!) and emits raw RGB24 buffers for instant Qt rendering.
+    zero multi-frame reorder lag!) directly from `frame.planes[0]` (zero numpy dependency!)
+    and emits `(rgb_bytes, width, height, stride, rotation_deg, fps)`.
     """
 
     def __init__(
         self,
         host: str = "127.0.0.1",
         port: int = 9200,
-        on_rgb_frame: Optional[Callable[[bytes, int, int, int, float], None]] = None,
+        on_rgb_frame: Optional[Callable[[bytes, int, int, int, int, float], None]] = None,
         on_raw_packet: Optional[Callable[[H264Packet, float], None]] = None,
         on_status: Optional[Callable[[bool, str], None]] = None,
-        reconnect_delay: float = 1.0,
+        reconnect_delay: float = 1.5,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -185,10 +186,10 @@ class H264StreamReader:
                 if self._on_rgb_frame is not None:
                     decoder = self._create_decoder()
 
-                self._emit_status(
-                    True, f"Đang nhận H.264 60FPS từ iKeyStream ({self.host}:{self.port})"
-                )
-
+                # IMPORTANT: Wait until the FIRST valid IKH4 frame arrives before emitting
+                # connected=True! (pymobiledevice3 usbmux forward accepts localhost TCP even
+                # when iKeyStream isn't broadcasting yet, then immediately closes.)
+                announced_live = False
                 got_keyframe = False
                 frame_count = 0
                 fps_t0 = time.monotonic()
@@ -207,6 +208,12 @@ class H264StreamReader:
                     payload = _recv_exact(sock, payload_len)
                     if payload is None:
                         break
+
+                    if not announced_live:
+                        announced_live = True
+                        self._emit_status(
+                            True, f"Đang nhận H.264 60FPS từ iKeyStream ({self.host}:{self.port})"
+                        )
 
                     is_keyframe = bool(flags & 1)
                     pkt = H264Packet(
@@ -241,7 +248,9 @@ class H264StreamReader:
                             continue
                         for frame in frames:
                             rgb_frame = frame.reformat(format="rgb24")
-                            rgb_bytes = rgb_frame.to_ndarray().tobytes()
+                            plane = rgb_frame.planes[0]
+                            rgb_bytes = bytes(plane)
+                            stride = int(plane.line_size)
                             fw, fh = rgb_frame.width, rgb_frame.height
                             rot = cg_orientation_to_rotation_deg(cg_ori, fw, fh)
                             frame_count += 1
@@ -250,25 +259,23 @@ class H264StreamReader:
                                 self._fps = frame_count / (now - fps_t0)
                                 frame_count = 0
                                 fps_t0 = now
-                            self._on_rgb_frame(rgb_bytes, fw, fh, rot, self._fps)
+                            self._on_rgb_frame(rgb_bytes, fw, fh, stride, rot, self._fps)
 
                 if not self._stop_event.is_set():
                     self._fps = 0.0
-                    self._emit_status(False, "Đang chờ iKeyStream phát sóng trên iPhone (cổng 9200)…")
+                    if announced_live:
+                        self._emit_status(False, "iKeyStream đã dừng phát sóng (cổng 9200).")
                     self._stop_event.wait(self.reconnect_delay)
 
-            except ImportError:
+            except ImportError as exc:
                 self._emit_status(
                     False,
-                    "Thiếu thư viện 'av' (PyAV) để giải mã H.264 — hãy chạy setup_windows.bat lại!",
+                    f"Thiếu thư viện giải mã H.264 ({exc}) — hãy chạy setup_windows.bat lại!",
                 )
                 return
-            except Exception as exc:
+            except Exception:
                 if not self._stop_event.is_set():
                     self._fps = 0.0
-                    self._emit_status(
-                        False, f"Chưa thấy luồng H.264 cổng {self.port} ({exc}) — đang thử lại…"
-                    )
                     self._stop_event.wait(self.reconnect_delay)
             finally:
                 self._active_sock = None

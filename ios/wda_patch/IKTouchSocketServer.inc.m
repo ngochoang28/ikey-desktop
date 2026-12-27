@@ -1,12 +1,11 @@
 // IKTouchSocketServer.inc.m
 // Embedded low-latency binary TCP multi-touch server for iKeyDesktop (port 8200).
-// Injected directly into WebDriverAgentRunner/UITestingUITests.m at build time so no
-// .pbxproj edits or private XCTest link-time headers are required.
+// Uses ARC-safe Objective-C @protocols (ZERO raw objc_msgSend on init... methods!)
+// and dispatches XCTest synthesis safely on the main queue with @try/@catch isolation.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <XCTest/XCTest.h>
-#import <objc/message.h>
 #import <objc/runtime.h>
 
 #include <arpa/inet.h>
@@ -21,6 +20,41 @@
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Weverything"
+
+@protocol IKXCSynthesizedEventRecordProto <NSObject>
+@optional
+- (instancetype)initWithName:(NSString *)name interfaceOrientation:(UIInterfaceOrientation)orientation;
+- (instancetype)initWithName:(NSString *)name;
+- (void)addPointerEventPath:(id)path;
+- (BOOL)synthesizeWithError:(NSError **)error;
+@end
+
+@protocol IKXCPointerEventPathProto <NSObject>
+@optional
+- (instancetype)initForTouchAtPoint:(CGPoint)point offset:(double)offset;
+- (void)setIndex:(NSUInteger)index;
+- (void)moveToPoint:(CGPoint)point atOffset:(double)offset;
+- (void)liftUpAtOffset:(double)offset;
+@end
+
+@protocol IKXCPointerEventProto <NSObject>
+@optional
+- (void)setOffset:(double)offset;
+@end
+
+@protocol IKXCEventSynthesizerProto <NSObject>
+@optional
++ (id)sharedSession;
+- (id)eventSynthesizer;
+- (void)synthesizeEvent:(id)record completion:(void (^)(NSError *error))completion;
+- (void)_XCT_synthesizeEvent:(id)record completion:(void (^)(NSError *error))completion;
+@end
+
+@protocol IKFBXCTestDaemonsProxyProto <NSObject>
+@optional
++ (BOOL)synthesizeEventWithRecord:(id)record error:(NSError **)error;
++ (id)testRunnerProxy;
+@end
 
 static uint32_t ik_read_u32_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
@@ -82,7 +116,7 @@ static uint64_t ik_now_us(void) {
     BOOL _statefulSupported;
     NSMutableDictionary<NSNumber *, NSValue *> *_activeFingers;
     dispatch_queue_t _acceptQueue;
-    dispatch_queue_t _synthQueue;
+    dispatch_queue_t _stateQueue;
 }
 
 + (instancetype)startSharedServerOnPort:(uint16_t)port {
@@ -103,7 +137,7 @@ static uint64_t ik_now_us(void) {
         _statefulSupported = YES;
         _activeFingers = [NSMutableDictionary dictionary];
         _acceptQueue = dispatch_queue_create("com.ikeydesktop.touch.accept", DISPATCH_QUEUE_SERIAL);
-        _synthQueue = dispatch_queue_create("com.ikeydesktop.touch.synth", DISPATCH_QUEUE_SERIAL);
+        _stateQueue = dispatch_queue_create("com.ikeydesktop.touch.state", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -156,75 +190,56 @@ static uint64_t ik_now_us(void) {
         setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nodelay, sizeof(nodelay));
         [self serveClientFd:cfd];
         close(cfd);
-        // Safety: always lift any active stateful fingers if PC disconnects unexpectedly
-        dispatch_sync(_synthQueue, ^{
-            if (self->_activeFingers.count > 0) {
-                id rec = [self createEventRecordNamed:@"IKDisconnectRelease"];
-                for (NSNumber *fid in [self->_activeFingers allKeys]) {
-                    CGPoint pt = [self->_activeFingers[fid] CGPointValue];
-                    id path = [self createTouchPathAt:pt index:fid.unsignedIntegerValue];
-                    [self liftPath:path offset:0.001];
-                    [self stripInitialDownEventFromPath:path];
-                    [self addPath:path toRecord:rec];
-                }
-                [self->_activeFingers removeAllObjects];
-                [self dispatchEventRecord:rec];
-            }
-        });
+        [self releaseAllActiveFingers];
     }
 }
 
-#pragma mark - XCTest Runtime Synthesis Helpers
+#pragma mark - ARC-Safe XCTest Synthesis Helpers
 
 - (id)createEventRecordNamed:(NSString *)name {
     Class recCls = NSClassFromString(@"XCSynthesizedEventRecord");
     if (!recCls) return nil;
-    id allocRec = [recCls alloc];
-    SEL selOri = NSSelectorFromString(@"initWithName:interfaceOrientation:");
-    if ([allocRec respondsToSelector:selOri]) {
-        return ((id (*)(id, SEL, NSString *, UIInterfaceOrientation))objc_msgSend)(
-            allocRec, selOri, name, _orientation);
+    id<IKXCSynthesizedEventRecordProto> allocRec = [recCls alloc];
+    if ([allocRec respondsToSelector:@selector(initWithName:interfaceOrientation:)]) {
+        return [allocRec initWithName:name interfaceOrientation:_orientation];
     }
-    SEL selName = NSSelectorFromString(@"initWithName:");
-    if ([allocRec respondsToSelector:selName]) {
-        return ((id (*)(id, SEL, NSString *))objc_msgSend)(allocRec, selName, name);
+    if ([allocRec respondsToSelector:@selector(initWithName:)]) {
+        return [allocRec initWithName:name];
     }
     return nil;
 }
 
 - (void)addPath:(id)path toRecord:(id)record {
     if (!path || !record) return;
-    SEL addSel = NSSelectorFromString(@"addPointerEventPath:");
-    if ([record respondsToSelector:addSel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(record, addSel, path);
+    id<IKXCSynthesizedEventRecordProto> rec = record;
+    if ([rec respondsToSelector:@selector(addPointerEventPath:)]) {
+        [rec addPointerEventPath:path];
     }
 }
 
 - (id)createTouchPathAt:(CGPoint)pt index:(NSUInteger)fingerIndex {
     Class pathCls = NSClassFromString(@"XCPointerEventPath");
     if (!pathCls) return nil;
-    id allocPath = [pathCls alloc];
-    SEL initSel = NSSelectorFromString(@"initForTouchAtPoint:offset:");
-    if (![allocPath respondsToSelector:initSel]) return nil;
-    id path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(allocPath, initSel, pt, 0.0);
-    SEL setIdxSel = NSSelectorFromString(@"setIndex:");
-    if (path && [path respondsToSelector:setIdxSel]) {
-        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(path, setIdxSel, fingerIndex);
+    id<IKXCPointerEventPathProto> allocPath = [pathCls alloc];
+    if (![allocPath respondsToSelector:@selector(initForTouchAtPoint:offset:)]) return nil;
+    id<IKXCPointerEventPathProto> path = [allocPath initForTouchAtPoint:pt offset:0.0];
+    if (path && [path respondsToSelector:@selector(setIndex:)]) {
+        [path setIndex:fingerIndex];
     }
     return path;
 }
 
 - (void)movePath:(id)path toPoint:(CGPoint)pt offset:(double)offset {
-    SEL moveSel = NSSelectorFromString(@"moveToPoint:atOffset:");
-    if ([path respondsToSelector:moveSel]) {
-        ((void (*)(id, SEL, CGPoint, double))objc_msgSend)(path, moveSel, pt, offset);
+    id<IKXCPointerEventPathProto> p = path;
+    if ([p respondsToSelector:@selector(moveToPoint:atOffset:)]) {
+        [p moveToPoint:pt atOffset:offset];
     }
 }
 
 - (void)liftPath:(id)path offset:(double)offset {
-    SEL liftSel = NSSelectorFromString(@"liftUpAtOffset:");
-    if ([path respondsToSelector:liftSel]) {
-        ((void (*)(id, SEL, double))objc_msgSend)(path, liftSel, offset);
+    id<IKXCPointerEventPathProto> p = path;
+    if ([p respondsToSelector:@selector(liftUpAtOffset:)]) {
+        [p liftUpAtOffset:offset];
     }
 }
 
@@ -237,10 +252,9 @@ static uint64_t ik_now_us(void) {
         NSMutableArray *arr = (NSMutableArray *)eventsObj;
         if (arr.count >= 2) {
             [arr removeObjectAtIndex:0];
-            id ev = arr.firstObject;
-            SEL setOff = NSSelectorFromString(@"setOffset:");
-            if (ev && [ev respondsToSelector:setOff]) {
-                ((void (*)(id, SEL, double))objc_msgSend)(ev, setOff, 0.0);
+            id<IKXCPointerEventProto> ev = arr.firstObject;
+            if (ev && [ev respondsToSelector:@selector(setOffset:)]) {
+                [ev setOffset:0.0];
             }
         }
     }
@@ -248,52 +262,112 @@ static uint64_t ik_now_us(void) {
 
 - (NSError *)dispatchEventRecord:(id)record {
     if (!record) {
-        return [NSError errorWithDomain:@"IKTouch" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Nil XCSynthesizedEventRecord"}];
+        return [NSError errorWithDomain:@"IKTouch"
+                                   code:-1
+                               userInfo:@{NSLocalizedDescriptionKey: @"Nil XCSynthesizedEventRecord"}];
     }
 
     __block NSError *resultErr = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    void (^completion)(NSError *) = ^(NSError *err) {
-        resultErr = err;
-        dispatch_semaphore_signal(sem);
-    };
 
-    // Preferred: XCTRunnerDaemonSession sharedSession -> synthesizeEvent:completion:
-    Class sessionCls = NSClassFromString(@"XCTRunnerDaemonSession");
-    SEL sharedSel = NSSelectorFromString(@"sharedSession");
-    SEL synthCompSel = NSSelectorFromString(@"synthesizeEvent:completion:");
-    if (sessionCls && [sessionCls respondsToSelector:sharedSel]) {
-        id session = ((id (*)(id, SEL))objc_msgSend)(sessionCls, sharedSel);
-        if (session && [session respondsToSelector:synthCompSel]) {
-            ((void (*)(id, SEL, id, void (^)(NSError *)))objc_msgSend)(
-                session, synthCompSel, record, completion);
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
-            return resultErr;
+    // Invoke XCTest synthesis from the MAIN THREAD (never blocks main runloop -> zero deadlock!)
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            // 1. Preferred: Appium WDA's own FBXCTestDaemonsProxy.testRunnerProxy -> _XCT_synthesizeEvent:completion:
+            Class wdaProxyCls = NSClassFromString(@"FBXCTestDaemonsProxy");
+            if (wdaProxyCls && [wdaProxyCls respondsToSelector:@selector(testRunnerProxy)]) {
+                id<IKXCEventSynthesizerProto> proxy = [(id)wdaProxyCls testRunnerProxy];
+                if (proxy && [proxy respondsToSelector:@selector(_XCT_synthesizeEvent:completion:)]) {
+                    [proxy _XCT_synthesizeEvent:record completion:^(NSError *err) {
+                        resultErr = err;
+                        dispatch_semaphore_signal(sem);
+                    }];
+                    return;
+                }
+            }
+
+            // 2. Fallback: XCTRunnerDaemonSession.sharedSession -> synthesizeEvent:completion:
+            Class sessionCls = NSClassFromString(@"XCTRunnerDaemonSession");
+            if (sessionCls && [sessionCls respondsToSelector:@selector(sharedSession)]) {
+                id<IKXCEventSynthesizerProto> session = [(id)sessionCls sharedSession];
+                if (session && [session respondsToSelector:@selector(synthesizeEvent:completion:)]) {
+                    [session synthesizeEvent:record completion:^(NSError *err) {
+                        resultErr = err;
+                        dispatch_semaphore_signal(sem);
+                    }];
+                    return;
+                }
+            }
+
+            // 3. Fallback: [XCUIDevice sharedDevice].eventSynthesizer -> synthesizeEvent:completion:
+            id<IKXCEventSynthesizerProto> dev = (id)[XCUIDevice sharedDevice];
+            if (dev && [dev respondsToSelector:@selector(eventSynthesizer)]) {
+                id<IKXCEventSynthesizerProto> synth = [dev eventSynthesizer];
+                if (synth && [synth respondsToSelector:@selector(synthesizeEvent:completion:)]) {
+                    [synth synthesizeEvent:record completion:^(NSError *err) {
+                        resultErr = err;
+                        dispatch_semaphore_signal(sem);
+                    }];
+                    return;
+                }
+            }
+
+            // 4. Fallback: [record synthesizeWithError:&err]
+            id<IKXCSynthesizedEventRecordProto> rec = record;
+            if ([rec respondsToSelector:@selector(synthesizeWithError:)]) {
+                NSError *syncErr = nil;
+                [rec synthesizeWithError:&syncErr];
+                resultErr = syncErr;
+                dispatch_semaphore_signal(sem);
+                return;
+            }
+
+            resultErr = [NSError errorWithDomain:@"IKTouch"
+                                            code:-2
+                                        userInfo:@{NSLocalizedDescriptionKey: @"No XCTest synthesizer available"}];
+            dispatch_semaphore_signal(sem);
+        } @catch (NSException *ex) {
+            NSString *msg = [NSString stringWithFormat:@"NSException %@: %@", ex.name, ex.reason];
+            resultErr = [NSError errorWithDomain:@"IKTouch"
+                                            code:-3
+                                        userInfo:@{NSLocalizedDescriptionKey: msg}];
+            dispatch_semaphore_signal(sem);
         }
-    }
+    });
 
-    // Fallback 1: [XCUIDevice sharedDevice].eventSynthesizer
-    id dev = [XCUIDevice sharedDevice];
-    SEL synthObjSel = NSSelectorFromString(@"eventSynthesizer");
-    if (dev && [dev respondsToSelector:synthObjSel]) {
-        id synth = ((id (*)(id, SEL))objc_msgSend)(dev, synthObjSel);
-        if (synth && [synth respondsToSelector:synthCompSel]) {
-            ((void (*)(id, SEL, id, void (^)(NSError *)))objc_msgSend)(
-                synth, synthCompSel, record, completion);
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
-            return resultErr;
+    long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
+    if (timedOut != 0 && resultErr == nil) {
+        return [NSError errorWithDomain:@"IKTouch"
+                                   code:-4
+                               userInfo:@{NSLocalizedDescriptionKey: @"synthesizeEvent timeout (2s)"}];
+    }
+    return resultErr;
+}
+
+- (NSError *)releaseAllActiveFingers {
+    __block id rec = nil;
+    dispatch_sync(_stateQueue, ^{
+        if (self->_activeFingers.count > 0) {
+            @try {
+                rec = [self createEventRecordNamed:@"IKReleaseAll"];
+                for (NSNumber *fid in [self->_activeFingers allKeys]) {
+                    CGPoint pt = [self->_activeFingers[fid] CGPointValue];
+                    id path = [self createTouchPathAt:pt index:fid.unsignedIntegerValue];
+                    [self liftPath:path offset:0.001];
+                    [self stripInitialDownEventFromPath:path];
+                    [self addPath:path toRecord:rec];
+                }
+                [self->_activeFingers removeAllObjects];
+            } @catch (NSException *ex) {
+                [self->_activeFingers removeAllObjects];
+                rec = nil;
+            }
         }
+    });
+    if (rec != nil) {
+        return [self dispatchEventRecord:rec];
     }
-
-    // Fallback 2: [record synthesizeWithError:&err]
-    SEL syncSel = NSSelectorFromString(@"synthesizeWithError:");
-    if ([record respondsToSelector:syncSel]) {
-        NSError *__autoreleasing syncErr = nil;
-        ((BOOL (*)(id, SEL, NSError *__autoreleasing *))objc_msgSend)(record, syncSel, &syncErr);
-        return syncErr;
-    }
-
-    return [NSError errorWithDomain:@"IKTouch" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"No XCTest synthesizer available"}];
+    return nil;
 }
 
 #pragma mark - Binary Protocol Handler
@@ -326,13 +400,11 @@ static uint64_t ik_now_us(void) {
         uint8_t count = hdr[3];
 
         if (cmd == 4) {
-            // PING
             [self sendAckToFd:fd ok:YES mode:(_statefulSupported ? 1 : 2) synthUs:0 errorMsg:nil];
             continue;
         }
 
         if (cmd == 5) {
-            // SET_ORIENTATION (count = UIInterfaceOrientation 1..4)
             if (count >= 1 && count <= 4) {
                 _orientation = (UIInterfaceOrientation)count;
             }
@@ -341,30 +413,14 @@ static uint64_t ik_now_us(void) {
         }
 
         if (cmd == 3) {
-            // RELEASE_ALL active stateful fingers
             uint64_t t0 = ik_now_us();
-            __block NSError *err = nil;
-            dispatch_sync(_synthQueue, ^{
-                if (self->_activeFingers.count > 0) {
-                    id rec = [self createEventRecordNamed:@"IKReleaseAll"];
-                    for (NSNumber *fid in [self->_activeFingers allKeys]) {
-                        CGPoint pt = [self->_activeFingers[fid] CGPointValue];
-                        id path = [self createTouchPathAt:pt index:fid.unsignedIntegerValue];
-                        [self liftPath:path offset:0.001];
-                        [self stripInitialDownEventFromPath:path];
-                        [self addPath:path toRecord:rec];
-                    }
-                    [self->_activeFingers removeAllObjects];
-                    err = [self dispatchEventRecord:rec];
-                }
-            });
+            NSError *err = [self releaseAllActiveFingers];
             uint32_t dt = (uint32_t)(ik_now_us() - t0);
             [self sendAckToFd:fd ok:(err == nil) mode:(_statefulSupported ? 1 : 2) synthUs:dt errorMsg:err.localizedDescription];
             continue;
         }
 
         if (cmd == 1) {
-            // STATEFUL_EVENTS: count * 12 bytes [u8 fid, u8 phase(0=D,1=M,2=U), f32 x, f32 y, u16 dur_ms]
             if (count == 0 || count > 10) {
                 [self sendAckToFd:fd ok:NO mode:2 synthUs:0 errorMsg:@"Invalid finger count"];
                 continue;
@@ -374,51 +430,52 @@ static uint64_t ik_now_us(void) {
             const uint8_t *payloadPtr = payload;
 
             uint64_t t0 = ik_now_us();
-            __block NSError *err = nil;
-            dispatch_sync(_synthQueue, ^{
-                id rec = [self createEventRecordNamed:@"IKStateful"];
-                for (uint8_t i = 0; i < count; i++) {
-                    const uint8_t *e = payloadPtr + (size_t)i * 12;
-                    uint8_t fid = e[0];
-                    uint8_t phase = e[1];
-                    float x = ik_read_f32_be(e + 2);
-                    float y = ik_read_f32_be(e + 6);
-                    CGPoint pt = CGPointMake((CGFloat)x, (CGFloat)y);
+            __block id rec = nil;
+            __block NSString *buildErr = nil;
+            dispatch_sync(_stateQueue, ^{
+                @try {
+                    rec = [self createEventRecordNamed:@"IKStateful"];
+                    for (uint8_t i = 0; i < count; i++) {
+                        const uint8_t *e = payloadPtr + (size_t)i * 12;
+                        uint8_t fid = e[0];
+                        uint8_t phase = e[1];
+                        float x = ik_read_f32_be(e + 2);
+                        float y = ik_read_f32_be(e + 6);
+                        CGPoint pt = CGPointMake((CGFloat)x, (CGFloat)y);
 
-                    id path = [self createTouchPathAt:pt index:(NSUInteger)fid];
-                    if (phase == 0) {
-                        // DOWN without liftUp -> finger remains continuously pressed!
-                        self->_activeFingers[@(fid)] = [NSValue valueWithCGPoint:pt];
-                    } else if (phase == 1) {
-                        // MOVE existing held finger without lifting!
-                        [self movePath:path toPoint:pt offset:0.001];
-                        [self stripInitialDownEventFromPath:path];
-                        self->_activeFingers[@(fid)] = [NSValue valueWithCGPoint:pt];
-                    } else {
-                        // UP: lift only this finger
-                        [self liftPath:path offset:0.001];
-                        [self stripInitialDownEventFromPath:path];
-                        [self->_activeFingers removeObjectForKey:@(fid)];
+                        id path = [self createTouchPathAt:pt index:(NSUInteger)fid];
+                        if (phase == 0) {
+                            self->_activeFingers[@(fid)] = [NSValue valueWithCGPoint:pt];
+                        } else if (phase == 1) {
+                            [self movePath:path toPoint:pt offset:0.001];
+                            [self stripInitialDownEventFromPath:path];
+                            self->_activeFingers[@(fid)] = [NSValue valueWithCGPoint:pt];
+                        } else {
+                            [self liftPath:path offset:0.001];
+                            [self stripInitialDownEventFromPath:path];
+                            [self->_activeFingers removeObjectForKey:@(fid)];
+                        }
+                        [self addPath:path toRecord:rec];
                     }
-                    [self addPath:path toRecord:rec];
-                }
-                err = [self dispatchEventRecord:rec];
-                if (err != nil) {
-                    self->_statefulSupported = NO;
-                    [self->_activeFingers removeAllObjects];
+                } @catch (NSException *ex) {
+                    buildErr = [NSString stringWithFormat:@"Build NSException %@: %@", ex.name, ex.reason];
+                    rec = nil;
                 }
             });
+
+            NSError *err = buildErr ? [NSError errorWithDomain:@"IKTouch" code:-5 userInfo:@{NSLocalizedDescriptionKey: buildErr}] : [self dispatchEventRecord:rec];
+            if (err != nil) {
+                dispatch_sync(_stateQueue, ^{
+                    self->_statefulSupported = NO;
+                    [self->_activeFingers removeAllObjects];
+                });
+            }
             uint32_t dt = (uint32_t)(ik_now_us() - t0);
-            [self sendAckToFd:fd
-                           ok:(err == nil)
-                         mode:(_statefulSupported ? 1 : 2)
-                      synthUs:dt
-                     errorMsg:err.localizedDescription];
+            [self sendAckToFd:fd ok:(err == nil) mode:(_statefulSupported ? 1 : 2) synthUs:dt errorMsg:err.localizedDescription];
             continue;
         }
 
         if (cmd == 2) {
-            // BATCH_STROKES: count * 20 bytes [u8 fid, u8 flags, f32 sx, f32 sy, f32 ex, f32 ey, u16 dur_ms]
             if (count == 0 || count > 10) {
                 [self sendAckToFd:fd ok:NO mode:2 synthUs:0 errorMsg:@"Invalid stroke count"];
                 continue;
@@ -428,40 +485,42 @@ static uint64_t ik_now_us(void) {
             const uint8_t *payloadPtr = payload;
 
             uint64_t t0 = ik_now_us();
-            __block NSError *err = nil;
-            dispatch_sync(_synthQueue, ^{
-                id rec = [self createEventRecordNamed:@"IKBatch"];
-                for (uint8_t i = 0; i < count; i++) {
-                    const uint8_t *e = payloadPtr + (size_t)i * 20;
-                    uint8_t fid = e[0];
-                    float sx = ik_read_f32_be(e + 2);
-                    float sy = ik_read_f32_be(e + 6);
-                    float ex = ik_read_f32_be(e + 10);
-                    float ey = ik_read_f32_be(e + 14);
-                    uint16_t durMs = ik_read_u16_be(e + 18);
-                    double durSec = MAX(0.006, (double)durMs / 1000.0);
+            __block id rec = nil;
+            __block NSString *buildErr = nil;
+            dispatch_sync(_stateQueue, ^{
+                @try {
+                    rec = [self createEventRecordNamed:@"IKBatch"];
+                    for (uint8_t i = 0; i < count; i++) {
+                        const uint8_t *e = payloadPtr + (size_t)i * 20;
+                        uint8_t fid = e[0];
+                        float sx = ik_read_f32_be(e + 2);
+                        float sy = ik_read_f32_be(e + 6);
+                        float ex = ik_read_f32_be(e + 10);
+                        float ey = ik_read_f32_be(e + 14);
+                        uint16_t durMs = ik_read_u16_be(e + 18);
+                        double durSec = MAX(0.006, (double)durMs / 1000.0);
 
-                    id path = [self createTouchPathAt:CGPointMake(sx, sy) index:(NSUInteger)fid];
-                    if (fabsf(ex - sx) > 0.5f || fabsf(ey - sy) > 0.5f) {
-                        [self movePath:path toPoint:CGPointMake(ex, ey) offset:durSec];
-                        [self liftPath:path offset:durSec + 0.002];
-                    } else {
-                        [self liftPath:path offset:durSec];
+                        id path = [self createTouchPathAt:CGPointMake(sx, sy) index:(NSUInteger)fid];
+                        if (fabsf(ex - sx) > 0.5f || fabsf(ey - sy) > 0.5f) {
+                            [self movePath:path toPoint:CGPointMake(ex, ey) offset:durSec];
+                            [self liftPath:path offset:durSec + 0.002];
+                        } else {
+                            [self liftPath:path offset:durSec];
+                        }
+                        [self addPath:path toRecord:rec];
                     }
-                    [self addPath:path toRecord:rec];
+                } @catch (NSException *ex) {
+                    buildErr = [NSString stringWithFormat:@"Batch NSException %@: %@", ex.name, ex.reason];
+                    rec = nil;
                 }
-                err = [self dispatchEventRecord:rec];
             });
+
+            NSError *err = buildErr ? [NSError errorWithDomain:@"IKTouch" code:-6 userInfo:@{NSLocalizedDescriptionKey: buildErr}] : [self dispatchEventRecord:rec];
             uint32_t dt = (uint32_t)(ik_now_us() - t0);
-            [self sendAckToFd:fd
-                           ok:(err == nil)
-                         mode:(_statefulSupported ? 1 : 2)
-                      synthUs:dt
-                     errorMsg:err.localizedDescription];
+            [self sendAckToFd:fd ok:(err == nil) mode:(_statefulSupported ? 1 : 2) synthUs:dt errorMsg:err.localizedDescription];
             continue;
         }
 
-        // Unknown command
         [self sendAckToFd:fd ok:NO mode:2 synthUs:0 errorMsg:@"Unknown cmd"];
     }
 }

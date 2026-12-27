@@ -356,10 +356,10 @@ class MainWindow(QMainWindow):
             self._frameReadySignal.emit()
 
     def _emit_h264_rgb_threadsafe(
-        self, rgb_bytes: bytes, w: int, h: int, rot_deg: int, fps: float
+        self, rgb_bytes: bytes, w: int, h: int, stride: int, rot_deg: int, fps: float
     ) -> None:
-        # Build owned QImage on the background H.264 decoder thread (zero UI-thread decode work!)
-        img = QImage(rgb_bytes, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+        # Build owned QImage on the background H.264 decoder thread directly from PyAV RGB24 plane (zero numpy!)
+        img = QImage(rgb_bytes, w, h, stride, QImage.Format.Format_RGB888).copy()
         if img.isNull():
             return
         should_signal = False
