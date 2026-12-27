@@ -1,0 +1,67 @@
+name: Build WebDriverAgent IPA (for Sideloadly)
+
+on:
+  workflow_dispatch:
+    inputs:
+      wda_ref:
+        description: "Git tag or branch of appium/WebDriverAgent (default: master)"
+        required: false
+        default: "master"
+        type: string
+
+jobs:
+  build-ipa:
+    name: Build Unsigned WDA .ipa (macOS Xcode)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout appium/WebDriverAgent
+        uses: actions/checkout@v4
+        with:
+          repository: appium/WebDriverAgent
+          ref: ${{ inputs.wda_ref || 'master' }}
+          submodules: recursive
+          path: WebDriverAgent
+
+      - name: Check available Xcode version
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Compile WebDriverAgentRunner for real iOS device (unsigned)
+        working-directory: WebDriverAgent
+        run: |
+          xcodebuild clean build-for-testing \
+            -project WebDriverAgent.xcodeproj \
+            -scheme WebDriverAgentRunner \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath derived_data \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package WebDriverAgentRunner-iOS.ipa (Sideloadly format)
+        working-directory: WebDriverAgent
+        run: |
+          APP_PATH=$(find derived_data/Build/Products -maxdepth 3 -name "WebDriverAgentRunner-Runner.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: WebDriverAgentRunner-Runner.app not found!"
+            find derived_data/Build/Products -maxdepth 4
+            exit 1
+          fi
+          echo "Found runner app at: $APP_PATH"
+          ls -la "$APP_PATH/PlugIns"
+
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r -9 ../WebDriverAgentRunner-iOS.ipa Payload
+          ls -lh ../WebDriverAgentRunner-iOS.ipa
+
+      - name: Upload WebDriverAgentRunner-iOS.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebDriverAgentRunner-iOS-IPA
+          path: WebDriverAgentRunner-iOS.ipa
+          retention-days: 30

@@ -1,0 +1,4 @@
+# Project dependencies for Windows 11 & cross-platform desktop
+PySide6>=6.7.0
+requests>=2.31.0
+pymobiledevice3>=4.14.0
