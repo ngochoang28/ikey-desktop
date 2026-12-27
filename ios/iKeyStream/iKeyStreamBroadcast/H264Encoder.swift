@@ -147,14 +147,14 @@ final class H264HardwareEncoder {
     fileprivate func handleEncodedSample(_ sampleBuffer: CMSampleBuffer, status: OSStatus) {
         guard status == noErr, CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
-        // Detect IDR keyframe cleanly via bridged NSDictionary (avoids CFString Hashable error)
+        // Detect IDR keyframe cleanly via bridged NSDictionary (kCMSampleAttachmentKey_NotSync)
         var isKeyframe = true
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(
             sampleBuffer,
             createIfNecessary: false
         ) as? [NSDictionary],
            let first = attachments.first,
-           let notSync = first[kCMSampleBufferAttachmentKey_NotSync as NSString] as? Bool {
+           let notSync = first[kCMSampleAttachmentKey_NotSync as NSString] as? Bool {
             isKeyframe = !notSync
         }
 
