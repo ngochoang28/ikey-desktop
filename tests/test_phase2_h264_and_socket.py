@@ -302,6 +302,77 @@ class TestPhase2H264AndStatefulTouch(unittest.TestCase):
         finally:
             sys.path.remove(str(patch_dir))
 
+    def test_batch_wasd_hold_duration_direct_rim_and_snap_hold(self) -> None:
+        from ikey_desktop.core.socket_touch_backend import encode_batch_packet
+
+        profile = create_free_fire_preset()
+        profile.tuning.joy_hold_ms = 340
+        profile.tuning.joy_direct_rim = False
+        mapper = CoordinateMapper(844.0, 390.0)
+        engine = MultiTouchEngine(profile, mapper, backend=None)
+        engine.set_play_enabled(True)
+        engine.set_mouse_locked(True)
+
+        # Steady WASD hold -> uses full joy_hold_ms and snap_hold=True (flags=1)
+        engine.on_key_down("W")
+        strokes, _ = engine.build_tick_strokes()
+        self.assertEqual(len(strokes), 1)
+        self.assertEqual(strokes[0].duration_ms, 340)
+        self.assertTrue(strokes[0].snap_hold)
+        pkt = encode_batch_packet(strokes)
+        self.assertEqual(len(pkt), 24)
+        self.assertEqual(pkt[5], 1)  # flags bit 0 = snap_hold
+
+        # Simultaneous mouse aim -> shrinks WASD slice for snappy camera response
+        engine.on_mouse_delta(18.0, 0.0)
+        strokes_aim, _ = engine.build_tick_strokes()
+        self.assertEqual(len(strokes_aim), 2)
+        self.assertLessEqual(strokes_aim[0].duration_ms, 90)
+
+        # Direct-rim mode -> start == end on rim, snap_hold=False (flags=0)
+        profile.tuning.joy_direct_rim = True
+        strokes_rim, _ = engine.build_tick_strokes()
+        self.assertEqual(len(strokes_rim), 1)
+        self.assertEqual(strokes_rim[0].start_x, strokes_rim[0].end_x)
+        self.assertEqual(strokes_rim[0].start_y, strokes_rim[0].end_y)
+        self.assertFalse(strokes_rim[0].snap_hold)
+        pkt_rim = encode_batch_packet(strokes_rim)
+        self.assertEqual(pkt_rim[5], 0)
+
+    def test_win32_vk_key_mapping_covers_wasd_and_controls(self) -> None:
+        from ikey_desktop.ui.win32_mouse import key_name_to_vk
+
+        self.assertEqual(key_name_to_vk("W"), 0x57)
+        self.assertEqual(key_name_to_vk("A"), 0x41)
+        self.assertEqual(key_name_to_vk("S"), 0x53)
+        self.assertEqual(key_name_to_vk("D"), 0x44)
+        self.assertEqual(key_name_to_vk("Shift"), 0x10)
+        self.assertEqual(key_name_to_vk("Space"), 0x20)
+        self.assertEqual(key_name_to_vk("LMB"), 0x01)
+        self.assertEqual(key_name_to_vk("RMB"), 0x02)
+        self.assertEqual(key_name_to_vk("F2"), 0x71)
+        self.assertEqual(key_name_to_vk("`"), 0xC0)
+
+    def test_socket_touch_landscape_to_physical_portrait_mapping(self) -> None:
+        backend = SocketTouchBackend(host="127.0.0.1", socket_port=8200)
+        backend.set_logical_size(844.0, 390.0)
+
+        # Standard Free Fire landscape (Notch on LEFT, ori=3): (x_l, y_l) -> (390 - y_l, x_l)
+        backend.set_ui_orientation(3)
+        self.assertEqual(backend.to_device_point(422.0, 195.0), (195.0, 422.0))
+        self.assertEqual(backend.to_device_point(700.0, 340.0), (50.0, 700.0))
+        self.assertEqual(backend.to_device_point(90.0, 140.0), (250.0, 90.0))
+
+        # Flipped landscape (Notch on RIGHT, ori=4): (x_l, y_l) -> (y_l, 844 - x_l)
+        backend.set_ui_orientation(4)
+        self.assertEqual(backend.to_device_point(422.0, 195.0), (195.0, 422.0))
+        self.assertEqual(backend.to_device_point(700.0, 340.0), (340.0, 144.0))
+
+        # Portrait (ori=1): pass-through inside 390x844
+        backend.set_logical_size(390.0, 844.0)
+        backend.set_ui_orientation(1)
+        self.assertEqual(backend.to_device_point(120.0, 600.0), (120.0, 600.0))
+
 
 if __name__ == "__main__":
     unittest.main()

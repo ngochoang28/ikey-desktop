@@ -38,11 +38,11 @@ struct ContentView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 22) {
-                Text("iKeyStream 60 FPS")
+                Text("iKeyStream USB")
                     .font(.system(size: 28, weight: .bold))
                     .foregroundColor(.white)
 
-                Text("Truyền hình H.264 phần cứng qua cáp USB (cổng 9200) cho iKeyDesktop trên Windows.")
+                Text("Truyền âm thanh Stereo siêu nhẹ (~20 ms, cổng 9201) & hình 60 FPS (cổng 9200) qua cáp USB sang Windows.")
                     .font(.system(size: 14))
                     .foregroundColor(Color(white: 0.72))
                     .multilineTextAlignment(.center)
@@ -60,12 +60,12 @@ struct ContentView: View {
                 .padding(.vertical, 8)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Cách dùng:")
+                    Text("Cách dùng (nghe tai nghe 3.5mm cắm laptop):")
                         .font(.headline)
                         .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
-                    Text("1. Cắm cáp USB nối iPhone với máy Windows.")
+                    Text("1. Cắm cáp USB nối iPhone với laptop Windows.")
                     Text("2. Bấm nút tròn xanh ở trên -> chọn \"Bắt đầu phát sóng\".")
-                    Text("3. Mở game (Free Fire) — iKeyDesktop sẽ tự chuyển sang 60 FPS H.264.")
+                    Text("3. Mở run_audio.bat trên laptop — chỉ truyền âm thanh Stereo (không mã hóa video, cực mát máy!).")
                 }
                 .font(.system(size: 13))
                 .foregroundColor(Color(white: 0.85))

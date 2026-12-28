@@ -375,8 +375,18 @@ class MultiTouchEngine:
 
         tick_ms = profile.tuning.tick_ms
         tap_ms = profile.tuning.tap_duration_ms
+        joy_hold_ms = profile.tuning.joy_hold_ms
+        joy_direct_rim = profile.tuning.joy_direct_rim
         logical_w, logical_h = self._mapper.logical_size
         aspect = logical_w / max(1.0, logical_h)
+
+        # Peek camera swipe first so we know whether to use a snappy aim slice or smooth long WASD hold
+        swipe = None
+        if mouse_locked and profile.aim:
+            swipe = self._mouselook.consume_swipe(profile.aim, anchor_only=True)
+
+        has_fast_event = (swipe is not None) or bool(taps)
+        active_hold_ms = max(45, min(90, tick_ms * 2)) if has_fast_event else joy_hold_ms
 
         strokes: List[TouchStroke] = []
 
@@ -386,33 +396,49 @@ class MultiTouchEngine:
         if jvec.active:
             sx, sy = self._mapper.norm_to_ios(jvec.center_x, jvec.center_y)
             ex, ey = self._mapper.norm_to_ios(jvec.target_x, jvec.target_y)
-            strokes.append(
-                TouchStroke(
-                    finger_id="wasd_stick",
-                    start_x=sx,
-                    start_y=sy,
-                    end_x=ex,
-                    end_y=ey,
-                    duration_ms=max(tick_ms, 80),
-                )
-            )
-
-        # 2. Mouse Camera Look (Aim Anchor)
-        if mouse_locked and profile.aim:
-            swipe = self._mouselook.consume_swipe(profile.aim)
-            if swipe is not None:
-                sx, sy = self._mapper.norm_to_ios(swipe.start_x, swipe.start_y)
-                ex, ey = self._mapper.norm_to_ios(swipe.end_x, swipe.end_y)
+            if joy_direct_rim:
+                # Direct-rim press: immediately holds full-speed at rim (ideal for Fixed Joystick in Free Fire!)
                 strokes.append(
                     TouchStroke(
-                        finger_id="camera_aim",
+                        finger_id="wasd_stick",
+                        start_x=ex,
+                        start_y=ey,
+                        end_x=ex,
+                        end_y=ey,
+                        duration_ms=active_hold_ms,
+                        snap_hold=False,
+                    )
+                )
+            else:
+                strokes.append(
+                    TouchStroke(
+                        finger_id="wasd_stick",
                         start_x=sx,
                         start_y=sy,
                         end_x=ex,
                         end_y=ey,
-                        duration_ms=max(10, min(18, tick_ms)),
+                        duration_ms=active_hold_ms,
+                        snap_hold=True,
                     )
                 )
+
+        # 2. Mouse Camera Look (Aim Anchor)
+        if swipe is not None:
+            sx, sy = self._mapper.norm_to_ios(swipe.start_x, swipe.start_y)
+            ex, ey = self._mapper.norm_to_ios(swipe.end_x, swipe.end_y)
+            dist_pt = math.hypot(ex - sx, ey - sy)
+            # Smooth velocity-controlled duration avoids wild touch-acceleration spikes in Free Fire
+            aim_dur_ms = int(max(36, min(95, 28.0 + dist_pt * 0.45)))
+            strokes.append(
+                TouchStroke(
+                    finger_id="camera_aim",
+                    start_x=sx,
+                    start_y=sy,
+                    end_x=ex,
+                    end_y=ey,
+                    duration_ms=aim_dur_ms,
+                )
+            )
 
         # 3. One-shot Tap keys
         emitted_ids: Set[str] = set()
@@ -430,7 +456,7 @@ class MultiTouchEngine:
             )
             emitted_ids.add(node.id)
 
-        # 4. Held buttons
+        # 4. Held buttons (e.g., Fire LMB)
         for node in profile.keys:
             if node.mode == "hold" and node.key in pressed and node.id not in emitted_ids:
                 ix, iy = self._mapper.norm_to_ios(node.x, node.y)
@@ -441,7 +467,7 @@ class MultiTouchEngine:
                         start_y=iy,
                         end_x=ix,
                         end_y=iy,
-                        duration_ms=max(tick_ms, 80),
+                        duration_ms=active_hold_ms,
                     )
                 )
 
@@ -523,7 +549,12 @@ class MultiTouchEngine:
             self._telemetry.latency_ms = latency
             self._telemetry.active_fingers = len(strokes)
             self._telemetry.total_dispatches += 1
-            self._telemetry.last_error = ""
+            srv_err = (
+                backend.last_server_error
+                if isinstance(backend, SocketTouchBackend)
+                else ""
+            )
+            self._telemetry.last_error = srv_err
             self._telemetry.mode_label = (
                 "Socket 8200 (Batch)"
                 if isinstance(backend, SocketTouchBackend)
@@ -546,7 +577,8 @@ class MultiTouchEngine:
             else:
                 active = self.step_once()
                 if active > 0:
-                    self._stop_event.wait(0.002)
+                    delay = 0.05 if self._telemetry.last_error else 0.002
+                    self._stop_event.wait(delay)
                 else:
                     self._wakeup_event.wait(timeout=0.016)
                     self._wakeup_event.clear()

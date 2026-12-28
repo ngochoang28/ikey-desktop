@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
+from typing import Optional, Set, Tuple
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -18,13 +18,24 @@ from PySide6.QtGui import (
     QPen,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QMenu, QWidget
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QLineEdit, QMenu, QWidget
 
 from ..core.coords import CoordinateMapper, ScreenRect, compute_fitted_rect
 from ..core.input_engine import MultiTouchEngine
 from ..core.profile import AimNode, JoystickNode, KeyNode, KeymapProfile
 from .key_names import qt_key_to_name, qt_mouse_button_to_name, qt_wheel_to_name
-from .win32_mouse import clip_cursor_to_screen_rect, release_cursor_clip
+from .win32_mouse import (
+    clip_cursor_to_screen_rect,
+    get_client_physical_rect,
+    get_cursor_pos,
+    is_key_physically_down,
+    is_windows,
+    poll_physical_keys,
+    release_cursor_clip,
+    set_cursor_pos,
+)
+
+_MOUSE_BUTTON_NAMES = frozenset({"LMB", "RMB", "MMB", "X1", "X2", "WheelUp", "WheelDown"})
 
 
 class ScreenCanvas(QWidget):
@@ -34,6 +45,7 @@ class ScreenCanvas(QWidget):
     profileModified = Signal()
     mouseLockChanged = Signal(bool)
     directTouchRequested = Signal(float, float)  # normalized (nx, ny)
+    directTouchStrokeRequested = Signal(float, float, float, float)  # nx1, ny1, nx2, ny2
     frameSizeChanged = Signal(int, int)
 
     def __init__(
@@ -60,11 +72,34 @@ class ScreenCanvas(QWidget):
         self._selected_node_id: str = ""
         self._dragging_node_id: str = ""
         self._drag_offset_norm: Tuple[float, float] = (0.0, 0.0)
+        self._direct_press_norm: Optional[Tuple[float, float]] = None
+        self._tap_indicator_norm: Optional[Tuple[float, float]] = None
         self._video_rect = ScreenRect(0.0, 0.0, 844.0, 390.0)
+
+        self._tap_clear_timer = QTimer(self)
+        self._tap_clear_timer.setSingleShot(True)
+        self._tap_clear_timer.setInterval(260)
+        self._tap_clear_timer.timeout.connect(self._clear_tap_indicator)
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        # Disable OS IME composition on the game canvas so Vietnamese Telex/VNI won't swallow WASD
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, False)
         self.setMinimumSize(560, 320)
+
+        # Windows hardware key polling timer (prevents UniKey/EVKey & auto-repeat from dropping held WASD)
+        self._phys_prev_down: Set[str] = set()
+        self._phys_timer = QTimer(self)
+        self._phys_timer.setInterval(16)
+        self._phys_timer.timeout.connect(self._poll_physical_keyboard)
+
+        # Windows physical-pixel FPS mouse delta poller (125 Hz, zero DPI scaling mismatch or warp loop!)
+        self._lock_phys_cx: int = 0
+        self._lock_phys_cy: int = 0
+        self._using_win32_mouse_poll: bool = False
+        self._mouse_poll_timer = QTimer(self)
+        self._mouse_poll_timer.setInterval(8)
+        self._mouse_poll_timer.timeout.connect(self._poll_locked_mouse_win32)
 
     @property
     def edit_mode(self) -> bool:
@@ -98,9 +133,83 @@ class ScreenCanvas(QWidget):
         self._edit_mode = edit_mode
         self._engine.set_play_enabled(not edit_mode)
         self._dragging_node_id = ""
+        self._phys_prev_down.clear()
         if not edit_mode:
             self.setFocus()
+            self._phys_timer.start()
+        else:
+            self._phys_timer.stop()
         self.update()
+
+    def _is_continuous_key(self, key_name: str) -> bool:
+        if self._profile.joystick and key_name in self._profile.joystick.bound_keys():
+            return True
+        return any(n.mode == "hold" and n.key == key_name for n in self._profile.keys)
+
+    def _poll_physical_keyboard(self) -> None:
+        """Sync held physical keyboard state on Windows via GetAsyncKeyState.
+
+        Immune to UniKey/EVKey Telex interception (W->ư, AA->â, DD->đ) and Qt auto-repeat
+        synthetic WM_KEYUP events that otherwise stop WASD movement after ~500 ms.
+        """
+        if self._edit_mode:
+            return
+        win = self.window()
+        if win is None or not win.isActiveWindow():
+            if self._phys_prev_down or self._engine.get_pressed_keys_snapshot():
+                self._phys_prev_down.clear()
+                self._engine.release_all()
+                self.update()
+            return
+
+        # Do not hijack typing when the user is actively editing a text field or spinbox
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
+            return
+
+        monitored: Set[str] = set()
+        continuous: Set[str] = set()
+        if self._profile.joystick:
+            jkeys = self._profile.joystick.bound_keys()
+            monitored.update(jkeys)
+            continuous.update(jkeys)
+        for node in self._profile.keys:
+            if not node.key:
+                continue
+            if node.key in _MOUSE_BUTTON_NAMES and not self._mouse_locked:
+                continue
+            monitored.add(node.key)
+            if node.mode == "hold":
+                continuous.add(node.key)
+
+        if not monitored:
+            return
+
+        down_now = poll_physical_keys(monitored)
+        if down_now is None:
+            return
+
+        before = self._engine.get_pressed_keys_snapshot()
+        changed = False
+
+        for k in down_now:
+            if k in continuous:
+                if k not in before:
+                    if self._engine.on_key_down(k):
+                        changed = True
+            else:
+                if k not in self._phys_prev_down and k not in before:
+                    if self._engine.on_key_down(k):
+                        changed = True
+
+        for k in before:
+            if k in monitored and k not in down_now:
+                if self._engine.on_key_up(k):
+                    changed = True
+
+        self._phys_prev_down = down_now
+        if changed:
+            self.update()
 
     def set_mouse_locked(self, locked: bool) -> None:
         if self._edit_mode:
@@ -112,14 +221,84 @@ class ScreenCanvas(QWidget):
         if locked:
             self.setFocus()
             self.setCursor(Qt.CursorShape.BlankCursor)
-            self._apply_win32_clip()
-            self._warp_cursor_to_center()
+            if is_windows():
+                self._start_win32_mouse_lock()
+            else:
+                self._using_win32_mouse_poll = False
+                self._apply_win32_clip()
+                self._warp_cursor_to_center()
         else:
+            self._mouse_poll_timer.stop()
+            self._using_win32_mouse_poll = False
             release_cursor_clip()
             self.unsetCursor()
             self._engine.release_all()
         self.mouseLockChanged.emit(locked)
         self.update()
+
+    def _start_win32_mouse_lock(self) -> None:
+        """Lock & center cursor in exact Win32 physical pixels (immune to 125%/150% DPI scaling!)."""
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        top_win = self.window()
+        win_rect = get_client_physical_rect(int(top_win.winId())) if top_win else None
+        if win_rect is not None:
+            wl, wt, wr, wb = win_rect
+            rel_tl = self.mapTo(top_win, QPoint(0, 0))
+            left = int(wl + rel_tl.x() * dpr)
+            top = int(wt + rel_tl.y() * dpr)
+            right = int(left + self.width() * dpr)
+            bottom = int(top + self.height() * dpr)
+            left = max(wl + 12, min(wr - 40, left + 12))
+            top = max(wt + 12, min(wb - 40, top + 12))
+            right = max(left + 40, min(wr - 12, right - 12))
+            bottom = max(top + 40, min(wb - 12, bottom - 12))
+        else:
+            rect = self._compute_video_rect()
+            tl = self.mapToGlobal(QPoint(int(rect.x), int(rect.y)))
+            br = self.mapToGlobal(QPoint(int(rect.x + rect.width), int(rect.y + rect.height)))
+            left = int(tl.x() * dpr) + 16
+            top = int(tl.y() * dpr) + 16
+            right = int(br.x() * dpr) - 16
+            bottom = int(br.y() * dpr) - 16
+
+        self._lock_phys_cx = (left + right) // 2
+        self._lock_phys_cy = (top + bottom) // 2
+        clip_cursor_to_screen_rect(left, top, right, bottom)
+        set_cursor_pos(self._lock_phys_cx, self._lock_phys_cy)
+        # Read back actual settled cursor pixel so DPI rounding / clip edge NEVER creates phantom drift!
+        actual = get_cursor_pos()
+        if actual is not None:
+            self._lock_phys_cx, self._lock_phys_cy = actual
+        self._using_win32_mouse_poll = True
+        self._mouse_poll_timer.start()
+
+    def _poll_locked_mouse_win32(self) -> None:
+        """Read exact relative physical-pixel mouse movement at 125 Hz with zero warp feedback."""
+        if not self._mouse_locked or self._edit_mode:
+            self._mouse_poll_timer.stop()
+            return
+        win = self.window()
+        if win is None or not win.isActiveWindow():
+            self.set_mouse_locked(False)
+            return
+        cur = get_cursor_pos()
+        if cur is None:
+            return
+        px, py = cur
+        dx = px - self._lock_phys_cx
+        dy = py - self._lock_phys_cy
+        if dx != 0 or dy != 0:
+            set_cursor_pos(self._lock_phys_cx, self._lock_phys_cy)
+            # Guard against huge single-frame OS warp outliers
+            dx = max(-90, min(90, dx))
+            dy = max(-90, min(90, dy))
+            self._engine.on_mouse_delta(float(dx), float(dy))
+            if self._demo_mode and self._profile.aim:
+                self._demo_aim_offset -= QPointF(
+                    dx * 0.35 * self._profile.aim.sens_x,
+                    dy * 0.35 * self._profile.aim.sens_y,
+                )
+                self.update()
 
     def select_node(self, node_id: str) -> None:
         self._selected_node_id = node_id
@@ -130,19 +309,54 @@ class ScreenCanvas(QWidget):
     def rotation_deg(self) -> int:
         return self._rotation_deg
 
-    def set_rotation_deg(self, deg: int) -> None:
+    def raw_frame_size(self) -> Optional[Tuple[int, int]]:
+        if self._frame_image is None or self._frame_image.isNull():
+            return None
+        return self._frame_image.width(), self._frame_image.height()
+
+    def displayed_size(self) -> Tuple[float, float]:
+        return self._rotated_frame_size()
+
+    def set_rotation_deg(self, deg: int, sync_mapper: bool = True) -> None:
         self._rotation_deg = int(deg) % 360
-        if self._frame_image is not None and not self._frame_image.isNull():
+        if sync_mapper and self._frame_image is not None and not self._frame_image.isNull():
             dw, dh = self._rotated_frame_size()
             self._mapper.sync_orientation_from_frame(int(dw), int(dh))
         self.update()
 
+    def sync_rotation_for_device(
+        self, device_w: float, device_h: float, raw_rot_deg: int = 270
+    ) -> int:
+        """Choose display rotation so the current frame matches the iPhone's logical orientation.
+
+        Pre-rotated images (like WDA /screenshot PNGs whose width >= height in landscape) stay at 0°,
+        while raw portrait framebuffers (like WDA MJPEG) rotate by ``raw_rot_deg`` (270° or 90°).
+        """
+        if self._frame_image is None or self._frame_image.isNull():
+            self._rotation_deg = 0
+            self.update()
+            return 0
+
+        img_landscape = self._frame_image.width() >= self._frame_image.height()
+        dev_landscape = float(device_w) >= float(device_h)
+        if img_landscape == dev_landscape:
+            target = 0
+        else:
+            cand = int(raw_rot_deg) % 360
+            target = cand if cand in (90, 270) else 270
+        self._rotation_deg = target
+        self.update()
+        return target
+
     def rotate_cw_90(self) -> int:
-        self.set_rotation_deg((self._rotation_deg + 90) % 360)
+        self.set_rotation_deg((self._rotation_deg + 90) % 360, sync_mapper=True)
         return self._rotation_deg
 
     def _rotated_frame_size(self) -> Tuple[float, float]:
         if self._frame_image is None or self._frame_image.isNull():
+            lw, lh = self._mapper.logical_size
+            if lw > 0 and lh > 0:
+                return float(lw), float(lh)
             if self._profile.orientation == "portrait":
                 return 390.0, 844.0
             return 844.0, 390.0
@@ -151,15 +365,20 @@ class ScreenCanvas(QWidget):
             return fh, fw
         return fw, fh
 
-    def update_qimage_frame(self, img: QImage) -> None:
+    def update_qimage_frame(self, img: QImage, sync_mapper: bool = True) -> None:
         if img.isNull():
             return
         prev_size = self._rotated_frame_size() if self._frame_image is not None else (0.0, 0.0)
         self._frame_image = img
         cur_size = self._rotated_frame_size()
         if cur_size != prev_size:
-            self._mapper.sync_orientation_from_frame(int(cur_size[0]), int(cur_size[1]))
+            if sync_mapper:
+                self._mapper.sync_orientation_from_frame(int(cur_size[0]), int(cur_size[1]))
             self.frameSizeChanged.emit(int(cur_size[0]), int(cur_size[1]))
+        self.update()
+
+    def _clear_tap_indicator(self) -> None:
+        self._tap_indicator_norm = None
         self.update()
 
     def update_jpeg_frame(self, jpeg_bytes: bytes) -> None:
@@ -309,6 +528,13 @@ class ScreenCanvas(QWidget):
 
         # 3. Mode badge banner in top-left of screen
         self._paint_mode_badge(painter, qrect)
+
+        # 4. Direct mouse click feedback ripple (Play Mode, unlocked cursor)
+        if not self._edit_mode and self._tap_indicator_norm is not None:
+            tx, ty = rect.norm_to_pixel(*self._tap_indicator_norm)
+            painter.setPen(QPen(QColor("#38bdf8"), 2.4))
+            painter.setBrush(QColor(56, 189, 248, 70))
+            painter.drawEllipse(QPointF(tx, ty), 14.0, 14.0)
 
     def _paint_standby_background(self, painter: QPainter, qrect: QRectF) -> None:
         painter.setBrush(QColor("#11161f"))
@@ -492,16 +718,18 @@ class ScreenCanvas(QWidget):
                 )
 
     def _paint_mode_badge(self, painter: QPainter, qrect: QRectF) -> None:
+        pressed = sorted(self._engine.get_pressed_keys_snapshot()) if not self._edit_mode else []
+        held_suffix = f" · Đang giữ: {'+'.join(pressed)}" if pressed else ""
         if self._edit_mode:
             text = "CHỈNH HUD · Kéo thả nút · Chuột phải để thêm"
             bg = QColor(14, 116, 144, 210)
         elif self._mouse_locked:
             toggle = self._profile.aim.toggle_key if self._profile.aim else "`"
-            text = f"ĐANG KHÓA CHUỘT (LIA CAMERA) · Nhấn [{toggle}] hoặc [Esc] để mở"
+            text = f"ĐANG KHÓA CHUỘT · Nhấn [{toggle}] hoặc [Esc] để mở{held_suffix}"
             bg = QColor(21, 128, 61, 220)
         else:
             toggle = self._profile.aim.toggle_key if self._profile.aim else "`"
-            text = f"CHẾ ĐỘ CHƠI · Nhấn [{toggle}] để khóa chuột lia camera"
+            text = f"CHẾ ĐỘ CHƠI · Nhấn [{toggle}] khóa chuột{held_suffix}"
             bg = QColor(30, 41, 59, 210)
 
         painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
@@ -544,12 +772,15 @@ class ScreenCanvas(QWidget):
                     self.update()
                 event.accept()
                 return
-            # Not locked: check if mouse button is bound; otherwise allow direct touch tap on screen
+            # Not locked: allow direct click (tap) or click-drag (swipe) directly on iPhone screen!
             if event.button() == Qt.MouseButton.LeftButton:
                 rect = self._compute_video_rect()
                 if rect.contains(pos.x(), pos.y()):
                     nx, ny = rect.pixel_to_norm(pos.x(), pos.y())
-                    self.directTouchRequested.emit(nx, ny)
+                    self._direct_press_norm = (nx, ny)
+                    self._tap_indicator_norm = (nx, ny)
+                    self._tap_clear_timer.start()
+                    self.update()
                     event.accept()
                     return
 
@@ -572,6 +803,10 @@ class ScreenCanvas(QWidget):
             return
 
         if not self._edit_mode and self._mouse_locked:
+            if self._using_win32_mouse_poll:
+                # On Windows, _poll_locked_mouse_win32 reads exact physical pixels at 125 Hz!
+                event.accept()
+                return
             if self._ignoring_warp:
                 self._ignoring_warp = False
                 return
@@ -604,6 +839,20 @@ class ScreenCanvas(QWidget):
                 self.update()
             event.accept()
             return
+        if event.button() == Qt.MouseButton.LeftButton and self._direct_press_norm is not None:
+            nx1, ny1 = self._direct_press_norm
+            self._direct_press_norm = None
+            rect = self._compute_video_rect()
+            pos = event.position()
+            nx2, ny2 = rect.pixel_to_norm(pos.x(), pos.y())
+            self._tap_indicator_norm = (nx2, ny2)
+            self._tap_clear_timer.start()
+            self.update()
+            self.directTouchStrokeRequested.emit(nx1, ny1, nx2, ny2)
+            if math.hypot(nx2 - nx1, ny2 - ny1) < 0.025:
+                self.directTouchRequested.emit(nx2, ny2)
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
@@ -616,11 +865,20 @@ class ScreenCanvas(QWidget):
         super().wheelEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        key_name = qt_key_to_name(event.key())
+
         if event.isAutoRepeat():
+            # Never drop a held WASD/hold key if a prior synthetic release cleared it
+            if (
+                not self._edit_mode
+                and key_name
+                and self._is_continuous_key(key_name)
+                and key_name not in self._engine.get_pressed_keys_snapshot()
+            ):
+                if self._engine.on_key_down(key_name):
+                    self.update()
             event.accept()
             return
-
-        key_name = qt_key_to_name(event.key())
 
         if self._edit_mode:
             if event.key() == Qt.Key.Key_Delete and self._selected_node_id:
@@ -657,10 +915,15 @@ class ScreenCanvas(QWidget):
             return
         if not self._edit_mode:
             key_name = qt_key_to_name(event.key())
-            if key_name and self._engine.on_key_up(key_name):
-                self.update()
-                event.accept()
-                return
+            if key_name:
+                # Ignore synthetic WM_KEYUP injected by UniKey/EVKey while physical key is still held!
+                if self._is_continuous_key(key_name) and is_key_physically_down(key_name) is True:
+                    event.accept()
+                    return
+                if self._engine.on_key_up(key_name):
+                    self.update()
+                    event.accept()
+                    return
         super().keyReleaseEvent(event)
 
     def focusOutEvent(self, event) -> None:

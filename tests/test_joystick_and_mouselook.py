@@ -73,6 +73,18 @@ class TestJoystickAndMouseLook(unittest.TestCase):
             self.assertLessEqual(swipe.end_x, aim.x + aim.zone_radius_x + 1e-6)
             self.assertGreater(swipe.end_x, swipe.start_x)
 
+    def test_mouselook_anchor_only_always_starts_at_safe_anchor(self) -> None:
+        ml = MouseLookEngine()
+        aim = AimNode(x=0.62, y=0.45, zone_radius_x=0.18, zone_radius_y=0.22, sens_x=1.5)
+        for _ in range(10):
+            ml.add_delta(60.0, -20.0)
+            swipe = ml.consume_swipe(aim, anchor_only=True)
+            self.assertIsNotNone(swipe)
+            self.assertAlmostEqual(swipe.start_x, aim.x, places=5)
+            self.assertAlmostEqual(swipe.start_y, aim.y, places=5)
+            self.assertGreater(swipe.end_x, aim.x)
+            self.assertLess(swipe.end_y, aim.y)
+
 
 if __name__ == "__main__":
     unittest.main()

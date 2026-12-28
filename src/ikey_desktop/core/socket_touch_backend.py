@@ -67,11 +67,12 @@ def encode_batch_packet(strokes: List[TouchStroke]) -> bytes:
     buf = bytearray(struct.pack(">2sBB", IK_MAGIC, CMD_BATCH, len(clipped)))
     for idx, s in enumerate(clipped):
         fid = (idx + 1) & 0xFF
+        flags = 1 if s.snap_hold else 0
         buf.extend(
             struct.pack(
                 ">BBffffH",
                 fid,
-                0,
+                flags,
                 float(s.start_x),
                 float(s.start_y),
                 float(s.end_x),
@@ -83,17 +84,35 @@ def encode_batch_packet(strokes: List[TouchStroke]) -> bytes:
 
 
 def orientation_str_to_ui_enum(orientation: str, width: float, height: float) -> int:
-    """Map orientation string to UIInterfaceOrientation (1=Portrait, 3=LandscapeRight, 4=LandscapeLeft)."""
+    """Map orientation string to UIInterfaceOrientation.
+
+    Note iOS convention:
+      - Standard Landscape (notch on LEFT, raw framebuffer rotated 270 deg) = UIInterfaceOrientationLandscapeRight (3)
+      - Flipped Landscape (notch on RIGHT, raw framebuffer rotated 90 deg)  = UIInterfaceOrientationLandscapeLeft (4)
+      - Portrait = 1, PortraitUpsideDown = 2
+    """
     ori = (orientation or "").upper()
     if "LANDSCAPERIGHT" in ori or "LANDSCAPE_RIGHT" in ori:
-        return 3
-    if "LANDSCAPE" in ori:
         return 4
+    if "LANDSCAPE" in ori:
+        return 3
     if "UPSIDEDOWN" in ori:
         return 2
     if "PORTRAIT" in ori:
         return 1
-    return 4 if width >= height else 1
+    return 3 if width >= height else 1
+
+
+def rotation_deg_to_ui_orientation(rot_deg: int) -> int:
+    """Map canvas video CW rotation degrees (0, 90, 180, 270) to iOS UIInterfaceOrientation."""
+    deg = int(rot_deg) % 360
+    if deg == 270:
+        return 3  # Notch on left (standard Free Fire landscape)
+    if deg == 90:
+        return 4  # Notch on right
+    if deg == 180:
+        return 2
+    return 1
 
 
 def _recv_exact(sock: socket.socket, n: int) -> Optional[bytes]:
@@ -124,6 +143,8 @@ class SocketTouchBackend(TouchBackend):
         self._lock = threading.Lock()
         self._sock: Optional[socket.socket] = None
         self._stateful_supported: bool = True
+        self._force_batch: bool = False
+        self._ui_orientation: int = 3
         self._last_server_error: str = ""
         self._last_synth_us: int = 0
         self._logical_size: Tuple[float, float] = (844.0, 390.0)
@@ -134,7 +155,18 @@ class SocketTouchBackend(TouchBackend):
 
     @property
     def supports_stateful(self) -> bool:
-        return self._stateful_supported
+        return self._stateful_supported and not self._force_batch
+
+    def set_force_batch(self, force_batch: bool) -> None:
+        self._force_batch = bool(force_batch)
+
+    @property
+    def ui_orientation(self) -> int:
+        return self._ui_orientation
+
+    @property
+    def wda_backend(self) -> WdaTouchBackend:
+        return self._wda
 
     @property
     def last_server_error(self) -> str:
@@ -212,13 +244,60 @@ class SocketTouchBackend(TouchBackend):
 
         return self._logical_size
 
+    def set_logical_size(self, width: float, height: float) -> None:
+        if width > 0 and height > 0:
+            self._logical_size = (float(width), float(height))
+
+    def to_device_point(self, x: float, y: float) -> Tuple[float, float]:
+        """Map logical UI points (e.g. 844x390 landscape) to iOS physical portrait points (390x844).
+
+        iOS XCTest's ``XCPointerEventPath initForTouchAtPoint:`` operates in physical portrait
+        glass coordinates (0..390 x 0..844) when ``XCSynthesizedEventRecord`` uses
+        ``UIInterfaceOrientationPortrait`` (1). Passing untransformed landscape X > 390 lands
+        completely off-screen!
+        """
+        w, h = self._logical_size
+        long_s = max(w, h)
+        short_s = min(w, h)
+        ori = self._ui_orientation
+        if ori == 3:
+            # LandscapeRight: Notch on LEFT, Cable on RIGHT -> (short - y, x)
+            px = max(1.0, min(short_s - 1.0, short_s - float(y)))
+            py = max(1.0, min(long_s - 1.0, float(x)))
+            return px, py
+        if ori == 4:
+            # LandscapeLeft: Notch on RIGHT, Cable on LEFT -> (y, long - x)
+            px = max(1.0, min(short_s - 1.0, float(y)))
+            py = max(1.0, min(long_s - 1.0, long_s - float(x)))
+            return px, py
+        if ori == 2:
+            # PortraitUpsideDown
+            px = max(1.0, min(short_s - 1.0, short_s - float(x)))
+            py = max(1.0, min(long_s - 1.0, long_s - float(y)))
+            return px, py
+        # Portrait (1)
+        return (
+            max(1.0, min(short_s - 1.0, float(x))),
+            max(1.0, min(long_s - 1.0, float(y))),
+        )
+
+    def set_ui_orientation(self, ui_ori: int) -> None:
+        if 1 <= int(ui_ori) <= 4:
+            self._ui_orientation = int(ui_ori)
+            if self._sock is not None:
+                try:
+                    # Keep IKTouchSocketServer in Portrait (1) so iOS applies zero hidden rotation
+                    # while Python transforms coordinates via to_device_point() into exact glass space.
+                    self._exchange(struct.pack(">2sBB", IK_MAGIC, CMD_SET_ORIENTATION, 1))
+                except Exception:
+                    pass
+
     def set_orientation(self, orientation: str, width: float, height: float) -> None:
         ui_ori = orientation_str_to_ui_enum(orientation, width, height)
-        if self._sock is not None:
-            try:
-                self._exchange(struct.pack(">2sBB", IK_MAGIC, CMD_SET_ORIENTATION, ui_ori))
-            except Exception:
-                pass
+        self.set_ui_orientation(ui_ori)
+
+    def capture_screenshot(self) -> Optional[bytes]:
+        return self._wda.capture_screenshot()
 
     def disconnect(self) -> None:
         try:
@@ -260,7 +339,19 @@ class SocketTouchBackend(TouchBackend):
         """
         if not events:
             return 0.0, True, ""
-        pkt = encode_stateful_packet(events)
+        mapped = []
+        for ev in events:
+            px, py = self.to_device_point(ev.x, ev.y)
+            mapped.append(
+                FingerEvent(
+                    finger_id=ev.finger_id,
+                    phase=ev.phase,
+                    x=px,
+                    y=py,
+                    duration_ms=ev.duration_ms,
+                )
+            )
+        pkt = encode_stateful_packet(mapped)
         t0 = time.perf_counter()
         ok, _mode, _us, err = self._exchange(pkt)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -276,7 +367,22 @@ class SocketTouchBackend(TouchBackend):
     def dispatch_strokes(self, strokes: List[TouchStroke]) -> float:
         if not strokes:
             return 0.0
-        pkt = encode_batch_packet(strokes)
+        mapped = []
+        for s in strokes:
+            psx, psy = self.to_device_point(s.start_x, s.start_y)
+            pex, pey = self.to_device_point(s.end_x, s.end_y)
+            mapped.append(
+                TouchStroke(
+                    finger_id=s.finger_id,
+                    start_x=psx,
+                    start_y=psy,
+                    end_x=pex,
+                    end_y=pey,
+                    duration_ms=s.duration_ms,
+                    snap_hold=s.snap_hold,
+                )
+            )
+        pkt = encode_batch_packet(mapped)
         t0 = time.perf_counter()
         ok, _mode, _us, err = self._exchange(pkt)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -32,7 +33,10 @@ from ..core.input_engine import EngineTelemetry, MultiTouchEngine
 from ..core.ios_bridge import IosDeviceInfo, IosDeviceManager, is_windows_admin
 from ..core.mjpeg_stream import MjpegStreamReader
 from ..core.profile import KeymapProfile, create_free_fire_preset
-from ..core.socket_touch_backend import SocketTouchBackend
+from ..core.socket_touch_backend import (
+    SocketTouchBackend,
+    rotation_deg_to_ui_orientation,
+)
 from ..core.touch_backend import (
     MockTouchBackend,
     TouchBackend,
@@ -52,10 +56,11 @@ class MainWindow(QMainWindow):
     _frameReadySignal = Signal()
     _streamStatusSignal = Signal(bool, str)
     _h264ActiveChangedSignal = Signal(bool, str)
-    _telemetrySignal = Signal(float, int, str, str)
+    _telemetrySignal = Signal(float, int, int, str, str)
     _devicesScannedSignal = Signal(list)
     _connectFinishedSignal = Signal(bool, str, float, float, int, str)
     _syncOrientationSignal = Signal(float, float, int, str)
+    _snapshotReadySignal = Signal(bytes)
 
     def __init__(
         self,
@@ -78,6 +83,10 @@ class MainWindow(QMainWindow):
         self._connecting: bool = False
         self._h264_live: bool = False
         self._manual_rotation_override: bool = False
+        self._ios_ori_override: int = 0
+        self._device_ui_ori: int = 3  # 3 = standard Free Fire landscape (notch left)
+        self._preferred_touch_mode: str = "socket_batch"
+        self._primary_socket_backend: Optional[SocketTouchBackend] = None
         # Zero-queue atomic latest-frame slot (decoded on background video thread!)
         self._frame_lock = threading.Lock()
         self._pending_qimage: Optional[QImage] = None
@@ -117,6 +126,7 @@ class MainWindow(QMainWindow):
         self._devicesScannedSignal.connect(self._on_devices_scanned)
         self._connectFinishedSignal.connect(self._on_connect_finished)
         self._syncOrientationSignal.connect(self._on_orientation_synced)
+        self._snapshotReadySignal.connect(self._on_snapshot_received)
 
         self._build_ui()
         self._setup_shortcuts()
@@ -169,7 +179,7 @@ class MainWindow(QMainWindow):
         self._canvas.nodeSelected.connect(self._on_node_selected)
         self._canvas.profileModified.connect(self._on_canvas_profile_modified)
         self._canvas.mouseLockChanged.connect(self._on_mouse_lock_changed)
-        self._canvas.directTouchRequested.connect(self._on_direct_touch)
+        self._canvas.directTouchStrokeRequested.connect(self._on_direct_touch_stroke)
         left_splitter.addWidget(self._canvas)
 
         # Collapsible log console
@@ -211,6 +221,9 @@ class MainWindow(QMainWindow):
         self._inspector.resetPresetRequested.connect(self._reset_free_fire_preset)
         self._inspector.applyStreamTuningRequested.connect(self._apply_stream_tuning)
         self._inspector.deleteSelectedRequested.connect(self._delete_selected_node)
+        self._inspector.touchModeChanged.connect(self._on_touch_mode_changed)
+        self._inspector.iosOrientationOverrideChanged.connect(self._on_ios_ori_override_changed)
+        self._inspector.testTouchRequested.connect(self._test_center_touch)
         body_row.addWidget(self._inspector)
 
         main_layout.addLayout(body_row, 1)
@@ -286,13 +299,20 @@ class MainWindow(QMainWindow):
         btn_rotate = QPushButton("Xoay 90°")
         btn_rotate.setToolTip("Xoay nhanh khung hình hiển thị 90° (khắc phục hình dọc khi game xoay ngang)")
         btn_rotate.clicked.connect(self._rotate_canvas_90)
-        btn_sync_size = QPushButton("Đồng bộ xoay màn hình")
+        btn_sync_size = QPushButton("Đồng bộ xoay")
         btn_sync_size.clicked.connect(self._sync_window_size)
+        btn_snapshot = QPushButton("Chụp 1 ảnh HUD")
+        btn_snapshot.setToolTip(
+            "Chụp 1 tấm ảnh tĩnh màn hình game để căn chỉnh nút khi tắt truyền video (0ms delay!)"
+        )
+        btn_snapshot.clicked.connect(self._capture_static_hud_snapshot)
 
         self._video_source_combo = QComboBox()
+        self._video_source_combo.addItem("Video: Tắt hình (Chỉ điều khiển)", "none")
         self._video_source_combo.addItem("Video: Tự động (H.264 60FPS)", "auto")
         self._video_source_combo.addItem("Video: H.264 60FPS (9200)", "h264")
         self._video_source_combo.addItem("Video: WDA MJPEG (9100)", "mjpeg")
+        self._video_source_combo.setCurrentIndex(0)
         self._video_source_combo.currentIndexChanged.connect(self._on_video_source_changed)
 
         row2.addWidget(btn_add_key)
@@ -300,6 +320,7 @@ class MainWindow(QMainWindow):
         row2.addWidget(btn_add_aim)
         row2.addWidget(btn_rotate)
         row2.addWidget(btn_sync_size)
+        row2.addWidget(btn_snapshot)
         row2.addWidget(self._video_source_combo)
         row2.addStretch(1)
 
@@ -381,7 +402,11 @@ class MainWindow(QMainWindow):
 
     def _emit_telemetry_threadsafe(self, tel: EngineTelemetry) -> None:
         self._telemetrySignal.emit(
-            tel.latency_ms, tel.active_fingers, tel.mode_label, tel.last_error
+            tel.latency_ms,
+            tel.active_fingers,
+            tel.total_dispatches,
+            tel.mode_label,
+            tel.last_error,
         )
 
     # ------------------------------------------------------------------
@@ -423,12 +448,20 @@ class MainWindow(QMainWindow):
             w, h = sock_backend.connect()
             ori = sock_backend.get_orientation()
             rot = orientation_to_rotation_deg(ori, w, h)
+            if self._ios_ori_override > 0:
+                sock_backend.set_ui_orientation(self._ios_ori_override)
+            else:
+                sock_backend.set_ui_orientation(rotation_deg_to_ui_orientation(rot))
+            sock_backend.set_force_batch(self._preferred_touch_mode == "socket_batch")
+            self._primary_socket_backend = sock_backend
             t = self._profile.tuning
             sock_backend.apply_stream_settings(t.mjpeg_fps, t.mjpeg_quality, t.mjpeg_scale)
+            if self._preferred_touch_mode == "wda_http":
+                return sock_backend.wda_backend, w, h, rot, "WDA HTTP 8100"
             mode_str = (
                 "Socket 8200 (Giữ liên tục)"
                 if sock_backend.supports_stateful
-                else "Socket 8200 (Batch)"
+                else "Socket 8200 (Batch nhanh)"
             )
             return sock_backend, w, h, rot, mode_str
         except Exception as exc:
@@ -518,22 +551,32 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Không thể kết nối", msg)
             return
 
+        self._device_ui_ori = rotation_deg_to_ui_orientation(rot)
         self._mapper.update_wda_window_size(w, h)
-        self._canvas.set_rotation_deg(rot)
+        actual_rot = self._canvas.sync_rotation_for_device(w, h, rot)
+        self._sync_socket_orientation()
         self._status_touch_mode.setText(f"Touch: {touch_mode}")
         self._append_log(
-            f"[OK] {msg} · {int(w)}×{int(h)} pt · Góc xoay: {rot}° · Điều khiển: {touch_mode}"
+            f"[OK] {msg} · {int(w)}×{int(h)} pt · Xoay hiển thị: {actual_rot}° · "
+            f"Tọa độ iOS: ori={self._infer_socket_ui_orientation()} · Điều khiển: {touch_mode}"
         )
         self._status_conn.setText(f"Trạng thái: Đã kết nối ({int(w)}×{int(h)} pt)")
         self._start_selected_video_streams()
 
     def _start_selected_video_streams(self) -> None:
-        mode = str(self._video_source_combo.currentData() or "auto")
+        mode = str(self._video_source_combo.currentData() or "none")
         self._h264.stop()
         self._mjpeg.stop()
         self._h264_live = False
 
-        if mode == "h264":
+        if mode == "none":
+            self._status_video.setText("Video: Tắt (Chỉ điều khiển)")
+            self._status_fps.setText("FPS: Tắt video")
+            self._append_log(
+                "[Chế độ Chỉ điều khiển] Đã tắt truyền hình ảnh (0ms delay trên màn hình iPhone). "
+                "Bấm [Chụp 1 ảnh HUD] để lấy nền căn chỉnh nút, rồi bấm F2 vào chơi!"
+            )
+        elif mode == "h264":
             if not has_pyav():
                 self._append_log("[Video] Chưa cài PyAV (av). Chạy lại setup_windows.bat để dùng H.264 60FPS.")
             self._status_video.setText("Video: Chờ H.264 (9200)…")
@@ -543,7 +586,6 @@ class MainWindow(QMainWindow):
             self._mjpeg.start()
         else:
             # Auto: start MJPEG immediately for instant picture, and listen on H.264 port 9200.
-            # The instant iKeyStream broadcast starts on iPhone, MJPEG stops so WDA CPU is 100% free!
             self._status_video.setText("Video: MJPEG (chờ H.264)")
             self._mjpeg.start()
             if has_pyav():
@@ -609,6 +651,7 @@ class MainWindow(QMainWindow):
         if self._backend:
             self._backend.disconnect()
             self._backend = None
+        self._primary_socket_backend = None
         self._engine.set_backend(None)
         self._bridge.stop_all()
         self._status_conn.setText("Trạng thái: Đã ngắt kết nối")
@@ -648,25 +691,188 @@ class MainWindow(QMainWindow):
             "[Chuột] Đã KHÓA chuột lia camera." if locked else "[Chuột] Đã mở khóa chuột."
         )
 
-    def _on_direct_touch(self, nx: float, ny: float) -> None:
+    def _on_direct_touch_stroke(
+        self, nx1: float, ny1: float, nx2: float, ny2: float
+    ) -> None:
         if self._backend is None or not self._backend.is_connected:
+            self._append_log("[Chạm trực tiếp] Chưa kết nối iPhone.")
             return
-        ix, iy = self._mapper.norm_to_ios(nx, ny)
-        stroke = TouchStroke("direct_tap", ix, iy, ix, iy, duration_ms=25)
+        ix1, iy1 = self._mapper.norm_to_ios(nx1, ny1)
+        ix2, iy2 = self._mapper.norm_to_ios(nx2, ny2)
+        is_drag = math.hypot(nx2 - nx1, ny2 - ny1) >= 0.025
+        if is_drag:
+            stroke = TouchStroke("direct_swipe", ix1, iy1, ix2, iy2, duration_ms=160)
+        else:
+            stroke = TouchStroke("direct_tap", ix1, iy1, ix1, iy1, duration_ms=60)
 
-        def _tap() -> None:
+        def _send() -> None:
             try:
-                if self._backend:
-                    self._backend.dispatch_strokes([stroke])
+                if not self._backend:
+                    return
+                ms = self._backend.dispatch_strokes([stroke])
+                extra = ""
+                if isinstance(self._backend, SocketTouchBackend):
+                    px, py = self._backend.to_device_point(ix1, iy1)
+                    extra = f" -> iOS({px:.0f},{py:.0f}) · map={self._backend.ui_orientation}"
+                    if self._backend.last_server_error:
+                        extra += f" · err={self._backend.last_server_error}"
+                kind = "Vuốt" if is_drag else "Chạm"
+                self._emit_log_threadsafe(
+                    f"[Chuột trực tiếp] {kind} ({ix1:.0f}, {iy1:.0f}) pt{extra} · {ms:.0f} ms"
+                )
             except Exception as exc:
                 self._emit_log_threadsafe(f"[Touch] Lỗi chạm trực tiếp: {exc}")
 
-        threading.Thread(target=_tap, daemon=True).start()
+        threading.Thread(target=_send, daemon=True).start()
+
+    def _infer_socket_ui_orientation(self) -> int:
+        """Compute iOS UIInterfaceOrientation from logical size + display rotation safely.
+
+        Never mistakenly reports Portrait (1) when the canvas displays a pre-rotated landscape
+        screenshot at 0°!
+        """
+        if self._ios_ori_override > 0:
+            return self._ios_ori_override
+        lw, lh = self._mapper.logical_size
+        if lw < lh:
+            return 1
+        raw = self._canvas.raw_frame_size()
+        rot = self._canvas.rotation_deg
+        if raw is not None:
+            raw_landscape = raw[0] >= raw[1]
+            if raw_landscape and rot == 180:
+                return 4
+            if not raw_landscape and rot == 90:
+                return 4
+        return self._device_ui_ori if self._device_ui_ori in (3, 4) else 3
+
+    def _sync_socket_orientation(self) -> None:
+        sock = self._primary_socket_backend
+        if sock is None or not sock.is_connected:
+            return
+        lw, lh = self._mapper.logical_size
+        sock.set_logical_size(lw, lh)
+        ui_ori = self._infer_socket_ui_orientation()
+        threading.Thread(target=sock.set_ui_orientation, args=(ui_ori,), daemon=True).start()
 
     def _rotate_canvas_90(self) -> None:
         self._manual_rotation_override = True
         deg = self._canvas.rotate_cw_90()
-        self._append_log(f"[Hiển thị] Đã xoay khung hình thủ công: {deg}°")
+        self._sync_socket_orientation()
+        lw, lh = self._mapper.logical_size
+        self._append_log(
+            f"[Hiển thị] Đã xoay khung hình thủ công: {deg}° · "
+            f"Tọa độ: {int(lw)}×{int(lh)} pt · ori={self._infer_socket_ui_orientation()}"
+        )
+
+    def _capture_static_hud_snapshot(self) -> None:
+        if self._backend is None or not self._backend.is_connected:
+            self._append_log("[Chụp HUD] Hãy kết nối iPhone trước khi chụp ảnh nền HUD.")
+            return
+        self._append_log("[Chụp HUD] Đang chụp 1 ảnh tĩnh màn hình game từ iPhone…")
+
+        def _work() -> None:
+            if not self._backend:
+                return
+            w, h = self._backend.get_window_size()
+            ori = self._backend.get_orientation()
+            rot = orientation_to_rotation_deg(ori, w, h)
+            self._syncOrientationSignal.emit(w, h, rot, ori)
+            png_bytes = self._backend.capture_screenshot()
+            if png_bytes:
+                self._snapshotReadySignal.emit(png_bytes)
+            else:
+                self._emit_log_threadsafe("[Chụp HUD] Không lấy được ảnh chụp từ WDA.")
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_snapshot_received(self, png_bytes: bytes) -> None:
+        img = QImage.fromData(png_bytes)
+        if img.isNull():
+            self._append_log("[Chụp HUD] Dữ liệu ảnh không hợp lệ.")
+            return
+        self._manual_rotation_override = False
+        # WDA /screenshot is ALREADY rotated by iOS to match screen orientation (0° display!).
+        lw, lh = self._mapper.logical_size
+        long_s, short_s = max(lw, lh), min(lw, lh)
+        if img.width() >= img.height():
+            self._mapper.update_wda_window_size(long_s, short_s)
+            if self._device_ui_ori not in (3, 4):
+                self._device_ui_ori = 3
+        else:
+            self._mapper.update_wda_window_size(short_s, long_s)
+            self._device_ui_ori = 1
+        self._canvas.update_qimage_frame(img, sync_mapper=False)
+        self._canvas.set_rotation_deg(0, sync_mapper=False)
+        self._sync_socket_orientation()
+        cur_w, cur_h = self._mapper.logical_size
+        self._append_log(
+            f"[Chụp HUD] Đã chụp ảnh nền tĩnh ({img.width()}×{img.height()} px) · "
+            f"Tọa độ: {int(cur_w)}×{int(cur_h)} pt · ori={self._infer_socket_ui_orientation()}. "
+            "Giờ bạn có thể kéo nút HUD chuẩn xác rồi bấm F2 để chơi!"
+        )
+
+    def _on_touch_mode_changed(self, mode: str) -> None:
+        self._preferred_touch_mode = mode
+        sock = self._primary_socket_backend
+        if sock is None or not sock.is_connected:
+            self._append_log(f"[Touch] Đã chọn chế độ cảm ứng: {mode} (áp dụng khi kết nối).")
+            return
+        if mode == "wda_http":
+            self._backend = sock.wda_backend
+            self._engine.set_backend(sock.wda_backend)
+            self._status_touch_mode.setText("Touch: WDA HTTP 8100")
+            self._append_log("[Touch] Đã chuyển sang WDA HTTP 8100.")
+        elif mode == "socket_batch":
+            sock.set_force_batch(True)
+            self._backend = sock
+            self._engine.set_backend(sock)
+            self._status_touch_mode.setText("Touch: Socket 8200 (Batch nhanh)")
+            self._append_log("[Touch] Đã chuyển sang Socket 8200 — Batch nhanh.")
+        else:
+            sock.set_force_batch(False)
+            self._backend = sock
+            self._engine.set_backend(sock)
+            lbl = "Socket 8200 (Giữ liên tục)" if sock.supports_stateful else "Socket 8200 (Batch nhanh)"
+            self._status_touch_mode.setText(f"Touch: {lbl}")
+            self._append_log(f"[Touch] Đã chuyển sang {lbl}.")
+
+    def _on_ios_ori_override_changed(self, ui_ori: int) -> None:
+        self._ios_ori_override = ui_ori
+        self._sync_socket_orientation()
+        if ui_ori > 0:
+            self._append_log(f"[Touch] Đã đặt hướng tọa độ iOS thủ công = {ui_ori}.")
+        else:
+            self._append_log("[Touch] Đã chuyển hướng tọa độ iOS về Tự động.")
+
+    def _test_center_touch(self) -> None:
+        if self._backend is None or not self._backend.is_connected:
+            self._append_log("[Test chạm] Chưa kết nối iPhone.")
+            return
+        ix, iy = self._mapper.norm_to_ios(0.5, 0.5)
+        self._append_log(
+            f"[Test chạm] Đang gửi lệnh chạm thử tại ({ix}, {iy}) pt · "
+            f"Mode: {self._engine.telemetry.mode_label}…"
+        )
+        stroke = TouchStroke("test_tap", ix, iy, ix, iy, duration_ms=60)
+
+        def _work() -> None:
+            try:
+                if not self._backend:
+                    return
+                ms = self._backend.dispatch_strokes([stroke])
+                extra = ""
+                if isinstance(self._backend, SocketTouchBackend):
+                    extra = (
+                        f" · iOS synth={self._backend.last_synth_us/1000.0:.1f}ms"
+                        f" · ori={self._backend.ui_orientation}"
+                        + (f" · err={self._backend.last_server_error}" if self._backend.last_server_error else "")
+                    )
+                self._emit_log_threadsafe(f"[Test chạm] Hoàn tất trong {ms:.1f} ms{extra}")
+            except Exception as exc:
+                self._emit_log_threadsafe(f"[Test chạm] Lỗi: {exc}")
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _sync_window_size(self) -> None:
         if self._backend is None or not self._backend.is_connected:
@@ -685,10 +891,13 @@ class MainWindow(QMainWindow):
 
     def _on_orientation_synced(self, w: float, h: float, rot: int, ori: str) -> None:
         self._manual_rotation_override = False
+        self._device_ui_ori = rotation_deg_to_ui_orientation(rot)
         self._mapper.update_wda_window_size(w, h)
-        self._canvas.set_rotation_deg(rot)
+        actual_rot = self._canvas.sync_rotation_for_device(w, h, rot)
+        self._sync_socket_orientation()
         self._append_log(
-            f"[WDA] Đã đồng bộ: {int(w)}×{int(h)} pt · Hướng: {ori} · Xoay khung hình: {rot}°"
+            f"[WDA] Đã đồng bộ: {int(w)}×{int(h)} pt · Hướng: {ori} · "
+            f"Xoay hiển thị: {actual_rot}° · Tọa độ iOS: ori={self._infer_socket_ui_orientation()}"
         )
 
     def _apply_stream_tuning(self) -> None:
@@ -778,10 +987,19 @@ class MainWindow(QMainWindow):
             self._pending_qimage = None
             self._pending_rot = None
             self._repaint_pending = False
-        if rot is not None and rot != self._canvas.rotation_deg:
-            self._canvas.set_rotation_deg(rot)
         if img is not None:
-            self._canvas.update_qimage_frame(img)
+            self._canvas.update_qimage_frame(img, sync_mapper=False)
+            if rot is not None:
+                if rot != self._canvas.rotation_deg:
+                    self._canvas.set_rotation_deg(rot, sync_mapper=True)
+                    self._sync_socket_orientation()
+            elif not self._manual_rotation_override:
+                lw, lh = self._mapper.logical_size
+                desired = 270 if self._device_ui_ori == 3 else (90 if self._device_ui_ori == 4 else 0)
+                self._canvas.sync_rotation_for_device(lw, lh, desired)
+        elif rot is not None and rot != self._canvas.rotation_deg:
+            self._canvas.set_rotation_deg(rot, sync_mapper=True)
+            self._sync_socket_orientation()
         if fps > 0:
             self._status_fps.setText(f"FPS: {fps:.1f}")
 
@@ -789,9 +1007,11 @@ class MainWindow(QMainWindow):
         if not self._h264_live:
             self._append_log(f"[Video] {msg}")
 
-    def _on_telemetry(self, latency_ms: float, fingers: int, mode_label: str, err: str) -> None:
+    def _on_telemetry(
+        self, latency_ms: float, fingers: int, dispatches: int, mode_label: str, err: str
+    ) -> None:
         self._status_ping.setText(f"Độ trễ: {latency_ms:.1f} ms")
-        self._status_fingers.setText(f"Điểm chạm: {fingers}")
+        self._status_fingers.setText(f"Điểm chạm: {fingers} (#{dispatches})")
         if mode_label:
             self._status_touch_mode.setText(f"Touch: {mode_label}")
         if err:

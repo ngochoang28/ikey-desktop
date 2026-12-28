@@ -95,6 +95,8 @@ class EngineTuning:
     mjpeg_scale: int = 38
     tick_ms: int = 30
     tap_duration_ms: int = 12
+    joy_hold_ms: int = 260
+    joy_direct_rim: bool = False
     overlay_opacity: float = 0.72
 
     def __post_init__(self) -> None:
@@ -103,6 +105,8 @@ class EngineTuning:
         self.mjpeg_scale = max(20, min(100, int(self.mjpeg_scale)))
         self.tick_ms = max(15, min(200, int(self.tick_ms)))
         self.tap_duration_ms = max(8, min(120, int(self.tap_duration_ms)))
+        self.joy_hold_ms = max(60, min(1200, int(self.joy_hold_ms)))
+        self.joy_direct_rim = bool(self.joy_direct_rim)
         self.overlay_opacity = max(0.0, min(1.0, float(self.overlay_opacity)))
 
 
@@ -203,12 +207,12 @@ def create_free_fire_preset() -> KeymapProfile:
         ),
         aim=AimNode(
             id="aim_main",
-            x=0.66,
-            y=0.44,
-            zone_radius_x=0.22,
-            zone_radius_y=0.30,
-            sens_x=1.25,
-            sens_y=0.95,
+            x=0.58,
+            y=0.42,
+            zone_radius_x=0.15,
+            zone_radius_y=0.16,
+            sens_x=1.0,
+            sens_y=0.80,
             invert_y=False,
             toggle_key="`",
         ),
@@ -236,6 +240,8 @@ def create_free_fire_preset() -> KeymapProfile:
             mjpeg_scale=38,
             tick_ms=30,
             tap_duration_ms=12,
+            joy_hold_ms=420,
+            joy_direct_rim=False,
             overlay_opacity=0.72,
         ),
     )

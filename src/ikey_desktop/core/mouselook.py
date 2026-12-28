@@ -27,7 +27,10 @@ class MouseLookEngine:
     """
 
     # Baseline normalized screen travel per desktop mouse pixel at sensitivity = 1.0
-    BASE_NORM_PER_PX = 0.00085
+    # Calibrated for 800-1600 DPI PC gaming mice (prevents 360-degree velocity spikes!)
+    BASE_NORM_PER_PX = 0.00018
+    MAX_BATCH_STEP_X = 0.14
+    MAX_BATCH_STEP_Y = 0.14
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -41,8 +44,9 @@ class MouseLookEngine:
         if dx == 0.0 and dy == 0.0:
             return
         with self._lock:
-            self._pending_dx += float(dx)
-            self._pending_dy += float(dy)
+            # Cap backlog accumulated during a ~290ms iOS touch window so camera never teleports
+            self._pending_dx = max(-900.0, min(900.0, self._pending_dx + float(dx)))
+            self._pending_dy = max(-900.0, min(900.0, self._pending_dy + float(dy)))
 
     def reset(self) -> None:
         """Clear accumulated deltas and reset virtual aim finger to anchor center."""
@@ -52,8 +56,15 @@ class MouseLookEngine:
             self._cursor_x = None
             self._cursor_y = None
 
-    def consume_swipe(self, node: Optional[AimNode]) -> Optional[CameraSwipe]:
-        """Consume pending mouse deltas and produce a safe bounded swipe stroke."""
+    def consume_swipe(
+        self, node: Optional[AimNode], anchor_only: bool = False
+    ) -> Optional[CameraSwipe]:
+        """Consume pending mouse deltas and produce a safe bounded swipe stroke.
+
+        When ``anchor_only=True`` (batch touch mode where iOS lifts the finger after each stroke),
+        every camera swipe starts cleanly at the safe anchor ``(node.x, node.y)`` so repeated
+        rightward/downward turns never drift onto right-edge HUD buttons (Fire / Scope / Jump).
+        """
         if node is None:
             self.reset()
             return None
@@ -64,7 +75,7 @@ class MouseLookEngine:
             self._pending_dx = 0.0
             self._pending_dy = 0.0
 
-        if abs(raw_dx) < 0.25 and abs(raw_dy) < 0.25:
+        if abs(raw_dx) < 1.5 and abs(raw_dy) < 1.5:
             return None
 
         delta_nx = raw_dx * self.BASE_NORM_PER_PX * node.sens_x
@@ -77,8 +88,19 @@ class MouseLookEngine:
         min_y = max(0.05, node.y - node.zone_radius_y)
         max_y = min(0.95, node.y + node.zone_radius_y)
 
-        # Always start from anchor center or current virtual finger; if target exceeds
-        # the safe camera zone, re-center start so 360-degree turning never clips on an edge.
+        if anchor_only:
+            sx, sy = node.x, node.y
+            step_x = min(node.zone_radius_x, self.MAX_BATCH_STEP_X)
+            step_y = min(node.zone_radius_y, self.MAX_BATCH_STEP_Y)
+            delta_nx = max(-step_x, min(step_x, delta_nx))
+            delta_ny = max(-step_y, min(step_y, delta_ny))
+            ex = max(min_x, min(max_x, sx + delta_nx))
+            ey = max(min_y, min(max_y, sy + delta_ny))
+            self._cursor_x = sx
+            self._cursor_y = sy
+            return CameraSwipe(start_x=sx, start_y=sy, end_x=ex, end_y=ey)
+
+        # Stateful continuous mode: continue from current virtual finger until hitting zone edge
         sx = self._cursor_x if self._cursor_x is not None else node.x
         sy = self._cursor_y if self._cursor_y is not None else node.y
 
@@ -87,7 +109,6 @@ class MouseLookEngine:
 
         if ex < min_x or ex > max_x or ey < min_y or ey > max_y:
             sx, sy = node.x, node.y
-            # Clamp single-tick jump to the zone boundary
             ex = max(min_x, min(max_x, sx + delta_nx))
             ey = max(min_y, min(max_y, sy + delta_ny))
 

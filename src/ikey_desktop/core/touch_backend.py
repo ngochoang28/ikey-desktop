@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import base64
 import http.client
 import json
 import logging
@@ -26,6 +27,7 @@ class TouchStroke:
     end_x: float
     end_y: float
     duration_ms: int = 25
+    snap_hold: bool = False  # True: snap center->rim in 15ms then hold continuously for duration_ms
 
 
 class TouchBackend(abc.ABC):
@@ -55,6 +57,10 @@ class TouchBackend(abc.ABC):
     def get_orientation(self) -> str:
         """Return device orientation string ('PORTRAIT', 'LANDSCAPE', etc.)."""
         return "LANDSCAPE"
+
+    def capture_screenshot(self) -> Optional[bytes]:
+        """Capture a single static PNG screenshot for HUD alignment in No-Video mode."""
+        return None
 
     @abc.abstractmethod
     def dispatch_strokes(self, strokes: List[TouchStroke]) -> float:
@@ -290,6 +296,16 @@ class WdaTouchBackend(TouchBackend):
             logger.warning("Không đọc được orientation từ WDA: %s", exc)
         w, h = self.get_window_size()
         return "LANDSCAPE" if w >= h else "PORTRAIT"
+
+    def capture_screenshot(self) -> Optional[bytes]:
+        try:
+            path = f"/session/{self._session_id}/screenshot" if self._session_id else "/screenshot"
+            st, data = self._request_json("GET", path)
+            if st < 400 and isinstance(data.get("value"), str):
+                return base64.b64decode(data["value"])
+        except Exception as exc:
+            logger.warning("Không chụp được ảnh màn hình từ WDA: %s", exc)
+        return None
 
     def dispatch_strokes(self, strokes: List[TouchStroke]) -> float:
         if not self._session_id or not strokes:

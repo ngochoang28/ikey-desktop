@@ -75,6 +75,44 @@ final class TcpStreamServer {
         }
     }
 
+    /// Send an IKAU framed uncompressed Int16 LE PCM audio packet to the connected USB host.
+    /// Header (12 bytes big-endian):
+    ///   [4B "IKAU"][4B sampleRate][1B channels][1B bitsPerSample][2B payloadLen][payload]
+    func sendAudio(
+        sampleRate: UInt32,
+        channels: UInt8,
+        bitsPerSample: UInt8 = 16,
+        payload: Data
+    ) {
+        lock.lock()
+        let fd = clientFd
+        lock.unlock()
+        guard fd >= 0, !payload.isEmpty else { return }
+
+        // Split oversized chunks cleanly to fit UInt16 length (and keep per-packet latency tiny)
+        let maxChunk = 16384
+        var offset = 0
+        while offset < payload.count {
+            let end = min(offset + maxChunk, payload.count)
+            let slice = payload.subdata(in: offset..<end)
+            offset = end
+
+            var header = Data(capacity: 12)
+            header.append(contentsOf: [0x49, 0x4B, 0x41, 0x55]) // "IKAU"
+            var srBE = sampleRate.bigEndian
+            var lenBE = UInt16(slice.count).bigEndian
+            withUnsafeBytes(of: &srBE) { header.append(contentsOf: $0) }
+            header.append(channels)
+            header.append(bitsPerSample)
+            withUnsafeBytes(of: &lenBE) { header.append(contentsOf: $0) }
+
+            if !writeAll(fd: fd, data: header) || !writeAll(fd: fd, data: slice) {
+                dropClient(fd: fd)
+                return
+            }
+        }
+    }
+
     private func runAcceptLoop() {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return }

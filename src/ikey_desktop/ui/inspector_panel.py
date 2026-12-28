@@ -41,6 +41,10 @@ class InspectorPanel(QFrame):
     applyStreamTuningRequested = Signal()
     deleteSelectedRequested = Signal()
 
+    touchModeChanged = Signal(str)  # "socket_stateful" | "socket_batch" | "wda_http"
+    iosOrientationOverrideChanged = Signal(int)  # 0=auto, 1=portrait, 3=land_left, 4=land_right
+    testTouchRequested = Signal()
+
     def __init__(self, profile: KeymapProfile, profiles_dir: Path, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("SidePanel")
@@ -248,6 +252,43 @@ class InspectorPanel(QFrame):
         sform.addRow("Nhạy dọc (Y):", self._quick_sens_y)
         layout.addWidget(sens_box)
 
+        # Touch transport & iOS orientation control box
+        touch_box = QGroupBox("Bộ gửi cảm ứng (iOS 26.5.2)")
+        tcform = QFormLayout(touch_box)
+        self._touch_mode_combo = QComboBox()
+        self._touch_mode_combo.addItem("Socket 8200 — Batch nhanh (Khuyên dùng)", "socket_batch")
+        self._touch_mode_combo.addItem("WDA HTTP 8100 (Dự phòng)", "wda_http")
+        self._touch_mode_combo.addItem("Socket 8200 — Stateful (iOS 26 không hỗ trợ)", "socket_stateful")
+        self._touch_mode_combo.currentIndexChanged.connect(
+            lambda _: self.touchModeChanged.emit(str(self._touch_mode_combo.currentData()))
+        )
+        self._joy_hold_spin = QSpinBox()
+        self._joy_hold_spin.setRange(60, 1200)
+        self._joy_hold_spin.setSingleStep(30)
+        self._joy_hold_spin.setSuffix(" ms")
+        self._joy_hold_spin.setToolTip(
+            "Chỉ dùng ở chế độ Batch: tăng 400–700 ms để giảm nhịp nghỉ; hoặc thử chuyển sang 'Giữ liên tục' ở trên!"
+        )
+        self._joy_hold_spin.valueChanged.connect(self._on_tuning_edited)
+        self._joy_direct_rim_chk = QCheckBox("Giữ thẳng trên vành WASD (mượt hơn nếu bật Joystick cố định)")
+        self._joy_direct_rim_chk.stateChanged.connect(self._on_tuning_edited)
+        self._ios_ori_combo = QComboBox()
+        self._ios_ori_combo.addItem("Tự động theo khung hình", 0)
+        self._ios_ori_combo.addItem("Ngang chuẩn — Tai thỏ trái (3)", 3)
+        self._ios_ori_combo.addItem("Ngang ngược — Tai thỏ phải (4)", 4)
+        self._ios_ori_combo.addItem("Dọc (1)", 1)
+        self._ios_ori_combo.currentIndexChanged.connect(
+            lambda _: self.iosOrientationOverrideChanged.emit(int(self._ios_ori_combo.currentData() or 0))
+        )
+        btn_test_tap = QPushButton("Test chạm thử vào tâm màn hình")
+        btn_test_tap.clicked.connect(self.testTouchRequested.emit)
+        tcform.addRow("Chế độ chạm:", self._touch_mode_combo)
+        tcform.addRow("Nhịp giữ WASD:", self._joy_hold_spin)
+        tcform.addRow(self._joy_direct_rim_chk)
+        tcform.addRow("Hướng tọa độ iOS:", self._ios_ori_combo)
+        tcform.addRow(btn_test_tap)
+        layout.addWidget(touch_box)
+
         # Stream & Touch Engine box
         stream_box = QGroupBox("Hình ảnh USB (WDA) & Độ trễ")
         tform = QFormLayout(stream_box)
@@ -330,6 +371,8 @@ class InspectorPanel(QFrame):
         self._qual_spin.setValue(t.mjpeg_quality)
         self._scale_spin.setValue(t.mjpeg_scale)
         self._tick_spin.setValue(t.tick_ms)
+        self._joy_hold_spin.setValue(t.joy_hold_ms)
+        self._joy_direct_rim_chk.setChecked(t.joy_direct_rim)
         self._opacity_slider.setValue(int(round(t.overlay_opacity * 100)))
         if self._profile.aim:
             self._quick_sens_x.setEnabled(True)
@@ -479,5 +522,7 @@ class InspectorPanel(QFrame):
         t.mjpeg_quality = int(self._qual_spin.value())
         t.mjpeg_scale = int(self._scale_spin.value())
         t.tick_ms = int(self._tick_spin.value())
+        t.joy_hold_ms = int(self._joy_hold_spin.value())
+        t.joy_direct_rim = self._joy_direct_rim_chk.isChecked()
         t.overlay_opacity = self._opacity_slider.value() / 100.0
         self.profileChanged.emit()
