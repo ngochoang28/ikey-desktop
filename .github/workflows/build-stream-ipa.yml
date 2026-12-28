@@ -6,9 +6,11 @@ on:
       runner:
         description: "macOS runner pool (switch if queued)"
         required: false
-        default: "macos-15-intel"
+        default: "macos-26"
         type: choice
         options:
+          - macos-26
+          - macos-15
           - macos-15-intel
           - macos-latest
   push:
@@ -20,7 +22,7 @@ on:
 jobs:
   build-stream-ipa:
     name: Build Unsigned iKeyStream-iOS.ipa (macOS Xcode)
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
 
     steps:
       - name: Checkout repository
