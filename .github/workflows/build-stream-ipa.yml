@@ -2,6 +2,15 @@ name: Build iKeyStream 60FPS H.264 IPA (for Sideloadly)
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner pool (switch if queued)"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-latest
   push:
     branches: [ main ]
     paths:
@@ -11,7 +20,7 @@ on:
 jobs:
   build-stream-ipa:
     name: Build Unsigned iKeyStream-iOS.ipa (macOS Xcode)
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
 
     steps:
       - name: Checkout repository
